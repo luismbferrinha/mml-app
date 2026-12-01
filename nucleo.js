@@ -1,0 +1,845 @@
+/* MML — app de registo. Núcleo: estado, numeração, stock e construção dos registos (sem ecrãs).
+   Corre no browser e no Node (testes). Cada registo é um conjunto de linhas das tabelas do esquema (Evento, Movimento, Batch,
+   Medicao, Evento_Equipamento, Ocorrencia, Documento, Documento_Linha), pronto para o importador do escritório. */
+(function (root) {
+  'use strict';
+  const N = {};
+  N.VERSAO_APP = '2026-12-01a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
+  const I = N.I = {};
+  const EPS = 1e-6;
+  const pad = (n, k) => String(n).padStart(k, '0');
+  N.pad = pad;
+  N.uuid = function () {
+    const c = root.crypto || (typeof require !== 'undefined' ? require('crypto').webcrypto : null);
+    if (c && c.randomUUID) return c.randomUUID();
+    const b = c.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const x = Array.from(b, v => pad(v.toString(16), 2)).join('');
+    return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+  };
+  N.hoje = function () { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}`; };
+  N.agora = function () { const d = new Date(); return `${N.hoje()}T${pad(d.getHours(), 2)}:${pad(d.getMinutes(), 2)}:${pad(d.getSeconds(), 2)}`; };
+  N.num = function (v) { if (v === '' || v == null) return null; const x = Number(String(v).replace(',', '.')); return isNaN(x) ? null : x; };
+  N.fmt = function (v, casas) { if (v == null || v === '') return ''; return Number(v).toLocaleString('pt-PT', { maximumFractionDigits: casas == null ? 2 : casas }); };
+  const r3 = x => Math.round(x * 1000) / 1000;
+  function falha(msg) { const e = new Error(msg); e.utilizador = true; throw e; }
+  function exigir(cond, msg) { if (!cond) falha(msg); }
+
+  // ---------------------------------------------------------------- dados (bibliotecas e estado da BD)
+  N.carregarDados = function (d) {
+    exigir(d && d.formato === 'mml-dados/1', 'Este ficheiro não é um ficheiro de dados da app (mml_dados.json).');
+    S.dados = d;
+    const t = d.tabelas, mapa = (nome, chave) => Object.fromEntries((t[nome] || []).map(x => [String(x[chave]), x]));
+    I.lote = mapa('Lote', 'Lote_ID'); I.item = mapa('Item', 'Item_ID'); I.itemTipo = mapa('Item_Tipo', 'Item_Tipo_ID');
+    I.esp = mapa('Especie', 'Especie_ID'); I.vari = mapa('Variedade', 'Variedade_ID'); I.ativ = mapa('Atividade', 'Atividade_ID');
+    I.equip = mapa('Equipamento', 'Equipamento_ID'); I.modelo = mapa('Modelo', 'Modelo_ID'); I.colab = mapa('Colaborador', 'N_Mec');
+    I.param = mapa('Parametro_Medicao', 'Parametro_ID'); I.docTipo = mapa('Documento_Tipo', 'Documento_Tipo_ID');
+    I.movTipo = mapa('Movimento_Tipo', 'Movimento_Tipo_ID'); I.faz = mapa('Fazenda', 'Fazenda_ID'); I.loteTipo = mapa('Lote_Tipo', 'Lote_Tipo_ID');
+    I.atributo = mapa('Atributo_Estado', 'Atributo_ID'); I.estEquip = mapa('Estado_Equipamento', 'Estado_ID'); I.arvore = mapa('Arvore', 'Arvore_ID');
+    I.perm = new Set((t.Atividade_Permissao || []).map(p => `${p.Atividade_ID}|${p.Movimento_Tipo_ID}|${p.Item_Tipo_ID}`));
+    I.rotas = (t.Produto_Etapa || []).slice().sort((a, b) => a.Especie_ID.localeCompare(b.Especie_ID) || Number(a.Ordem) - Number(b.Ordem));
+    I.recentes = new Set(d.eventos_recentes || []);
+    I.docsUsados = new Set(d.documentos_usados || []);
+    I.restricao = {};
+    (t.Lote_Item_Permitido || []).forEach(x => { (I.restricao[x.Lote_ID] = I.restricao[x.Lote_ID] || new Set()).add(x.Item_ID); });
+    return N.confirmarRecibos();   // P83: n.º de registos que estas listas confirmam (quem chama grava-os no aparelho)
+  };
+  N.nomeLote = id => { const l = I.lote[id]; return l ? `${id} · ${l.Nome || ''}`.trim() : (id || ''); };
+  N.nomeItem = id => (I.item[id] || {}).Nome || id || '';
+  N.nomePessoa = n => { const c = I.colab[String(n)]; return c ? c.Nome : (n ? String(n) : ''); };
+  N.nomeEquip = id => {
+    const e = I.equip[id]; if (!e) return id || '';
+    const m = I.modelo[e.Modelo_ID] || {}, tp = ((S.dados.tabelas.Equipamento_Tipo || []).find(t => t.Classe_ID === e.Classe_ID && t.Tipo_ID === e.Tipo_ID) || {}).Nome;
+    return [id, m.Marca || tp, m.Modelo && m.Modelo !== 'PENDENTE' ? m.Modelo : '', e.Matricula].filter(Boolean).join(' · ');
+  };
+  // armazém da mesma fazenda de um local (por defeito para guardar o produto embalado, D168)
+  N.armazemDe = lote => { const l = I.lote[lote]; if (!l) return ''; if (l.Lote_Tipo_ID === 'ARM') return lote;
+    const a = Object.values(I.lote).filter(x => x.Lote_Tipo_ID === 'ARM' && x.Fazenda_ID === l.Fazenda_ID).sort((x, y) => x.Lote_ID.localeCompare(y.Lote_ID))[0]; return a ? a.Lote_ID : ''; };
+  N.horasEntre = (hi, hf) => { if (!hi || !hf) return null; const m = s => { const [h, mi] = s.split(':').map(Number); return h * 60 + mi; }; const d = m(hf) - m(hi); return d > 0 ? Math.round(d / 6) / 10 : null; };
+  N.sim = v => ['S', 'TRUE', '1', 'SIM'].includes(String(v == null ? '' : v).toUpperCase());
+  // conta-km ou conta-horas da máquina (Modelo.Unidade_Contador: h / km); '' = não tem (melhorias 2 e 12)
+  N.unidadeContador = id => { const e = I.equip[id]; const u = e && (I.modelo[e.Modelo_ID] || {}).Unidade_Contador; return u === 'h' || u === 'km' ? u : ''; };
+  N.nomeContador = u => u === 'km' ? 'conta-km' : u === 'h' ? 'conta-horas' : 'conta-km ou conta-horas';
+  // última leitura conhecida: a do escritório (contadores.contador_equip) ou a dos registos deste aparelho, a mais recente.
+  // Com `ate` (data do registo) só contam as leituras desse dia ou de antes: um abastecimento atrasado compara-se com o que havia nesse dia.
+  N.ultimoContador = function (id, ate) {
+    const of = ((S.dados.contadores || {}).contador_equip || {})[id];
+    let melhor = of && (!ate || String(of.data || '') <= ate) ? { valor: Number(of.valor), data: String(of.data || '') } : null;
+    N.registosVivos().forEach(r => { const ev = r.tabelas.Evento[0] || {};
+      if (ate && String(ev.Data) > ate) return;
+      r.tabelas.Evento_Equipamento.forEach(l => { const c = N.num(l.Contador);
+        if (l.Equipamento_ID === id && c > 0 && (!melhor || String(ev.Data) >= melhor.data)) melhor = { valor: c, data: String(ev.Data) }; }); });
+    return melhor;
+  };
+  // área do lote em ha; os corredores CLT sem área própria usam a do lote-pai (D175); null = sem área (regra N44 do validador)
+  N.areaLote = function (id) {
+    const l = I.lote[id]; if (!l) return null;
+    let a = N.num(l.Area_ha);
+    if (!a && l.Lote_Pai_ID) a = N.num((I.lote[l.Lote_Pai_ID] || {}).Area_ha);
+    return a > 0 ? a : null;
+  };
+  // ---------------------------------------------------------------- quadrados do lote (D186, ponto 10 do ensaio)
+  // A grelha vem feita do escritório (ferramentas/quadrados.py): grelha fixa UTM 33S; cada quadrado [coluna, linha, área_ha, x, y].
+  N.grelha = function (lote) { return ((S.dados && S.dados.grelhas) || {})[lote] || null; };
+  N.codQuadrado = q => `${q[0]}-${q[1]}`;
+  // P75 (D195): a área escreve-se à mão só num local sem desenho que não é um lote (FAZ: trabalho fora dos lotes, ex.: CAM-07 para a comunidade)
+  N.areaAMao = lote => !N.grelha(lote) && (I.lote[lote] || {}).Lote_Tipo_ID === 'FAZ';
+  // quadrados já feitos neste lote e atividade desde o último «recomeçar»: os da BD e os registos deste aparelho ainda não importados
+  N.quadradosFeitos = function (lote, atividade) {
+    const k = `${lote}|${atividade}`, g = N.grelha(lote);
+    let feitos = new Set(((S.dados && S.dados.quadrados_feitos) || {})[k] || []);
+    const locais = N.registosVivos().flatMap(r => (r.tabelas && r.tabelas.Evento) || [])   // os confirmados já vêm nos quadrados_feitos
+      .filter(e => e.Lote_ID === lote && e.Atividade_ID === atividade)
+      .sort((a, b) => (String(a.Data) + String(a.Criado_Em)).localeCompare(String(b.Data) + String(b.Criado_Em)));
+    locais.forEach(e => {
+      if (e.Ciclo_Novo === 'S') feitos = new Set();
+      const m = /^(\d+)m:(.+)$/.exec(String(e.Quadrados || ''));
+      if (m && g && Number(m[1]) === g.lado) m[2].split(',').forEach(c => feitos.add(c));
+    });
+    return feitos;
+  };
+  // D186d: modo «início → fim». Toca-se no quadrado onde a equipa começou e no quadrado onde acabou; ficam feitos os quadrados
+  // entre os dois, linha a linha (ou coluna a coluna) como no ecrã. Na 1.ª linha a equipa vai do início para o lado mais longe
+  // (começa junto à borda mais próxima); em vaivém cada linha seguinte vai no sentido contrário, senão vão todas no mesmo sentido.
+  // As linhas do meio contam inteiras; na última conta-se da borda de entrada até ao quadrado do fim.
+  N.quadradosFaixa = function (lote, inicio, fim, sentido, vaivem) {
+    const g = N.grelha(lote); if (!g) return [];
+    const Q = Object.fromEntries(g.quadrados.map(q => [N.codQuadrado(q), q])), qi = Q[inicio], qf = Q[fim];
+    if (!qi || !qf) return [];
+    const col = sentido === 'colunas', chave = q => col ? q[3] : q[4], pos = q => col ? q[4] : q[3];
+    const grupos = new Map();
+    g.quadrados.forEach(q => { const k = chave(q); if (!grupos.has(k)) grupos.set(k, []); grupos.get(k).push(q); });
+    const ks = [...grupos.keys()].sort((a, b) => a - b), i0 = ks.indexOf(chave(qi)), i1 = ks.indexOf(chave(qf));
+    const pi = pos(qi), pf = pos(qf);
+    if (i0 === i1) return grupos.get(ks[i0]).filter(q => pos(q) >= Math.min(pi, pf) && pos(q) <= Math.max(pi, pf)).map(N.codQuadrado);
+    const l0 = grupos.get(ks[i0]).map(pos), dir0 = (pi - Math.min(...l0)) <= (Math.max(...l0) - pi) ? 1 : -1, passo = i1 > i0 ? 1 : -1;
+    const fora = [];
+    for (let k = i0, n = 0; ; k += passo, n++) {
+      const d = vaivem && n % 2 ? -dir0 : dir0, linha = grupos.get(ks[k]);
+      if (k === i0) fora.push(...linha.filter(q => d > 0 ? pos(q) >= pi : pos(q) <= pi));
+      else if (k === i1) fora.push(...linha.filter(q => d > 0 ? pos(q) <= pf : pos(q) >= pf));
+      else fora.push(...linha);
+      if (k === i1) break;
+    }
+    return fora.map(N.codQuadrado);
+  };
+  // área (ha) de uma lista de quadrados; nunca mais do que a área do lote (regra N44)
+  N.areaQuadrados = function (lote, codigos) {
+    const g = N.grelha(lote); if (!g) return 0;
+    const por = Object.fromEntries(g.quadrados.map(q => [N.codQuadrado(q), q[2]]));
+    const soma = [...new Set(codigos)].reduce((s, c) => s + (por[c] || 0), 0);
+    const max = N.areaLote(lote);
+    return Math.round(Math.min(soma, max == null ? soma : max) * 10000) / 10000;
+  };
+
+  N.PAPEL_GT = /^MML-GT-\d{3}$/;   // guias dos blocos impressos (D155); as da app são MML-GT-Tnn-NNNN
+
+  // registos locais que a BD ainda não tem (os que já estão no ficheiro de dados, ou que ele já confirmou, deixam de contar aqui)
+  N.registosVivos = () => (S.registos || []).filter(r => !r.confirmado && !naBD(r));
+  N.batches = function () {
+    const m = {};
+    (S.dados.batches || []).forEach(b => { m[b.Batch_GUID] = b; });
+    S.registos.forEach(r => r.tabelas.Batch.forEach(b => { m[b.Batch_GUID] = b; }));
+    return m;
+  };
+  function mapaSaldos() {   // todos os saldos, também os negativos (saída sem entrada registada, D74)
+    const m = new Map(), soma = (i, l, b, q) => { const k = `${i}|${l}|${b || ''}`; m.set(k, (m.get(k) || 0) + q); };
+    (S.dados.saldos || []).forEach(s => soma(s.Item_ID, s.Lote_ID, s.Batch_GUID, Number(s.Qtd)));
+    (S.dados.esgotados || []).forEach(s => soma(s.Item_ID, s.Lote_ID, s.Batch_GUID, 0));   // já toda embalada (D192): existe, com saldo 0 ou negativo
+    N.registosVivos().forEach(r => r.tabelas.Movimento.forEach(x => soma(x.Item_ID, x.Lote_ID, x.Batch_GUID, Number(x.Quantidade))));
+    return m;
+  }
+  N.saldos = function () {   // o que há (só os positivos)
+    const out = [];
+    mapaSaldos().forEach((q, k) => { if (q > EPS) { const [i, l, b] = k.split('|'); out.push({ Item_ID: i, Lote_ID: l, Batch_GUID: b, Qtd: r3(q) }); } });
+    return out;
+  };
+  N.saldo = (item, lote, batch) => { const q = mapaSaldos().get(`${item}|${lote}|${batch || ''}`) || 0; return Math.abs(q) > EPS ? r3(q) : 0; };
+  N.rotuloStock = function (s, bat) {
+    const b = (bat || N.batches())[s.Batch_GUID], it = I.item[s.Item_ID] || {};
+    const cod = b ? (b.Codigo_Externo || b.Batch_Codigo) : '';
+    return `${cod ? cod + ' · ' : ''}${it.Nome || s.Item_ID} · ${N.fmt(s.Qtd, 3)} ${it.Unidade_ID || ''} · em ${s.Lote_ID}`;
+  };
+
+  // ---------------------------------------------------------------- numeração (offline: cada tablet tem a sua sequência)
+  function tablet() { exigir(S.cfg && S.cfg.tablet, 'Falta configurar o tablet (ecrã Configuração).'); return S.cfg.tablet; }
+  function seq(tipo) {
+    const base = ((S.dados.contadores || {})[tipo] || {})[tablet()] || 0;
+    S.cont[tipo] = Math.max(S.cont[tipo] || 0, base) + 1;
+    return S.cont[tipo];
+  }
+  N.proximaColheita = function (lote) {
+    return Math.max(((S.dados.contadores || {}).col || {})[lote] || 0, S.cont.col[lote] || 0) + 1;
+  };
+  N.codigoColheita = (data, lote, ordem) => `COL-${data.replace(/-/g, '')}-${lote}-${pad(ordem, 3)}`;
+  function proximaEmbalagem(prefixo, ano) {
+    const k = `${prefixo}-${ano}`;
+    S.cont.emb[k] = Math.max(((S.dados.contadores || {}).emb || {})[k] || 0, S.cont.emb[k] || 0) + 1;
+    return `${prefixo}-${ano}-${pad(S.cont.emb[k], 4)}`;
+  }
+  N.proximoDocumento = function (tipo, consumir) {
+    const k = `${tipo}|${tablet()}`, pre = (I.docTipo[tipo] || {}).Prefixo_Numero || `MML-${tipo}-`;
+    const n = Math.max(((S.dados.contadores || {}).doc || {})[k] || 0, S.cont.doc[k] || 0) + 1;
+    if (consumir) S.cont.doc[k] = n;
+    return `${pre}${tablet()}-${pad(n, 4)}`;
+  };
+  // Marca como gasto o número que a guia levou (e só esse): editar uma guia mantém o número e não gasta outro.
+  function usarDocumento(tipo, numero) {
+    const k = `${tipo}|${tablet()}`, pre = (I.docTipo[tipo] || {}).Prefixo_Numero || `MML-${tipo}-`;
+    const m = String(numero).toUpperCase().match(/-(T\d\d)-(\d+)$/);
+    if (m && m[1] === tablet() && String(numero).toUpperCase().startsWith(String(pre).toUpperCase())) S.cont.doc[k] = Math.max(S.cont.doc[k] || 0, Number(m[2]));
+  }
+  function documentoLivre(tipo, numero) {
+    const k = `${tipo}|${String(numero).trim().toUpperCase()}`;
+    const local = S.registos.some(r => r.tabelas.Documento.some(d => `${d.Documento_Tipo_ID}|${String(d.Numero).toUpperCase()}` === k));
+    exigir(!I.docsUsados.has(k) && !local, `O número ${numero} já foi usado noutro documento.`);
+  }
+
+  // ---------------------------------------------------------------- construção das linhas
+  function novoRegisto(tipo, resumo) {
+    return { id: N.uuid(), tipo, criado_em: N.agora(), resumo, enviado: false, esquema: S.dados.esquema, app: N.VERSAO_APP,
+      tabelas: { Evento: [], Movimento: [], Batch: [], Medicao: [], Evento_Equipamento: [], Ocorrencia: [], Equipamento_Estado: [], Arvore_Estado: [], Documento: [], Documento_Linha: [] },
+      atualizar: { Documento: [], Documento_Linha: [] } };
+  }
+  function evento(r, f) {
+    exigir(f.Data && /^\d{4}-\d\d-\d\d$/.test(f.Data), 'Falta a data.');
+    exigir(f.Data <= N.hoje(), 'A data não pode ser no futuro.');
+    exigir(I.lote[f.Lote_ID], 'Falta escolher o local (lote).');
+    const e = Object.assign({ Evento_GUID: N.uuid(), Evento_Codigo: `EVT-${tablet()}-${pad(seq('evt'), 6)}`, Estado_Tarefa: 'Concluída',
+      Responsavel_N_Mec: S.cfg.n_mec || '', Criado_Em: N.agora(), Criado_Por: S.cfg.n_mec || '', Dispositivo_ID: tablet() }, f);
+    Object.keys(e).forEach(k => { if (e[k] == null) e[k] = ''; });
+    r.tabelas.Evento.push(e);
+    return e;
+  }
+  function batch(r, ev, f) {
+    const b = Object.assign({ Batch_GUID: N.uuid(), Batch_Codigo: `BAT-${tablet()}-${pad(seq('bat'), 6)}`, Evento_Criacao_GUID: ev.Evento_GUID,
+      Estado: 'Ativo', Data_Criacao: ev.Data_Fim || ev.Data, Estimado: 'N' }, f);
+    r.tabelas.Batch.push(b);
+    return b;
+  }
+  function mov(r, ev, tipo, item, lote, qtd, extra, medido) {   // medido (D192): peso da balança; grava-se mesmo que passe do que havia
+    const it = I.item[item];
+    exigir(it, `Produto desconhecido: ${item}`);
+    exigir(I.perm.has(`${ev.Atividade_ID}|${tipo}|${it.Item_Tipo_ID}`), `A atividade ${ev.Atividade_ID} não aceita «${(I.movTipo[tipo] || {}).Nome || tipo}» de ${it.Nome}.`);
+    exigir(qtd && Math.abs(qtd) > EPS, `Falta a quantidade de ${it.Nome}.`);
+    const rest = I.restricao[lote];
+    if (rest && qtd > 0 && it.Item_Tipo_ID !== 'ACAB') exigir(rest.has(item), `${lote} não aceita ${it.Nome}.`);
+    const rastreado = N.sim((I.itemTipo[it.Item_Tipo_ID] || {}).Rastreado_por_Batch);
+    exigir(!rastreado || (extra && extra.Batch_GUID), `${it.Nome} precisa do lote de produção.`);
+    if (qtd < 0 && !medido) {
+      const disp = N.saldo(item, lote, extra && extra.Batch_GUID) + pendente(r, item, lote, extra && extra.Batch_GUID);
+      exigir(!rastreado || disp + EPS >= -qtd, `Só há ${N.fmt(disp, 3)} ${it.Unidade_ID} de ${it.Nome} em ${lote}; não pode sair ${N.fmt(-qtd, 3)}.`);
+    }
+    const m = Object.assign({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Item_ID: item, Batch_GUID: '', Lote_ID: lote, Movimento_Tipo_ID: tipo,
+      Quantidade: r3(qtd), Unidade_ID: it.Unidade_ID }, extra || {});
+    r.tabelas.Movimento.push(m);
+    return m;
+  }
+  function pendente(r, item, lote, b) {   // movimentos do registo em construção (ainda não guardado)
+    return r.tabelas.Movimento.filter(m => m.Item_ID === item && m.Lote_ID === lote && m.Batch_GUID === (b || '')).reduce((a, m) => a + Number(m.Quantidade), 0);
+  }
+  function med(r, ev, param, valor, extra) {
+    exigir(I.param[param], `Parâmetro desconhecido: ${param}`);
+    r.tabelas.Medicao.push(Object.assign({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Lote_ID: ev.Lote_ID, Batch_GUID: '', Parametro_ID: param,
+      Valor: valor }, extra || {}));
+  }
+  function guardar(r) { S.registos.push(r); return r; }
+
+  // ---------------------------------------------------------------- produtos: colheita -> processamento -> embalagem
+  N.especiesComFruto = function () {
+    const m = {};
+    I.rotas.filter(e => Number(e.Ordem) === 1 && e.Item_Saida_ID).forEach(e => { m[e.Especie_ID] = e.Item_Saida_ID; });
+    Object.values(I.item).forEach(i => { if (i.Item_Tipo_ID === 'PRI' && i.Especie_ID && !m[i.Especie_ID]) m[i.Especie_ID] = i.Item_ID; });
+    const comRota = new Set(I.rotas.map(e => e.Especie_ID));
+    return Object.keys(m).filter(e => I.esp[e]).map(e => ({ Especie_ID: e, Item_ID: m[e], Nome: I.esp[e].Nome_Comum_PT, rota: comRota.has(e) }))
+      .sort((a, b) => (a.Especie_ID === 'ESP-0008' ? -1 : b.Especie_ID === 'ESP-0008' ? 1 : (b.rota - a.rota) || a.Nome.localeCompare(b.Nome, 'pt')));
+  };
+  N.colheita = function (f) {
+    const esp = N.especiesComFruto().find(e => e.Especie_ID === f.especie);
+    exigir(esp, 'Falta escolher o produto colhido.');
+    const lote = I.lote[f.lote];
+    exigir(lote && ['PLT', 'MAT'].includes(lote.Lote_Tipo_ID), 'A colheita faz-se num lote de plantação ou numa mata.');
+    const it = I.item[esp.Item_ID], q = N.num(f.quantidade), peso = N.num(f.peso_kg);
+    exigir(q > 0, `Falta a quantidade colhida (${it.Unidade_ID}).`);
+    const temVar = (S.dados.tabelas.Variedade || []).some(v => v.Especie_ID === f.especie);
+    exigir(!temVar || I.vari[f.variedade], 'Falta o tipo (variedade): uma colheita tem um só tipo.');
+    const ordem = N.num(f.ordem) || N.proximaColheita(f.lote);
+    const cod = N.codigoColheita(f.data, f.lote, ordem);
+    exigir(!Object.values(N.batches()).some(b => b.Codigo_Externo === cod && b.Item_ID === it.Item_ID), `O código ${cod} já existe: mudar o n.º de ordem.`);
+    const r = novoRegisto('colheita', `Colheita ${cod} · ${it.Nome} · ${N.fmt(q, 3)} ${it.Unidade_ID}`);
+    const kg = it.Unidade_ID === 'kg' ? q : peso;
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'PRO-01', Lote_ID: f.lote, Equipa_ID: f.equipa || '', Quantidade_Executada: kg || q,
+      Unidade_ID: kg ? 'kg' : it.Unidade_ID, N_Trabalhadores: N.num(f.n_trab) || '', Documento_Ref: cod, Observacao: f.obs || '' });
+    const b = batch(r, ev, { Item_ID: it.Item_ID, Variedade_ID: temVar ? f.variedade : '', Lote_Origem_ID: f.lote, Codigo_Externo: cod });
+    mov(r, ev, 'PRODUCAO', it.Item_ID, f.lote, q, { Batch_GUID: b.Batch_GUID });
+    if (it.Unidade_ID !== 'kg' && peso > 0) med(r, ev, 'PRO_PESO_FRUTOS', peso, { Batch_GUID: b.Batch_GUID });
+    if (N.num(f.n_arvores) > 0) med(r, ev, 'PRO_N_ARVORES', N.num(f.n_arvores), { Batch_GUID: b.Batch_GUID });
+    S.cont.col[f.lote] = Math.max(S.cont.col[f.lote] || 0, ordem);
+    r.codigo = cod;
+    return guardar(r);
+  };
+  // etapa seguinte de um lote de produção, pela rota do produto (Produto_Etapa)
+  // A etapa seguinte é a 1.ª da rota que consome o item e vem depois da etapa que deu o código ao Batch (D190: o cacau seco
+  // com código COL- vai para a Separação; o separado, SEP-, vai para a Embalagem; um saco, SAC-, só para a expedição).
+  N.etapaDe = function (itemEntrada, atividade, codigo) {
+    const cands = I.rotas.filter(e => e.Item_Entrada_ID === itemEntrada);
+    if (!cands.length) return null;
+    const pre = String(codigo || '').split('-')[0];
+    const feita = I.rotas.find(e => e.Especie_ID === cands[0].Especie_ID && e.Prefixo_Codigo && e.Prefixo_Codigo === pre);
+    const seguinte = cands.find(e => !feita || (e.Especie_ID === feita.Especie_ID && Number(e.Ordem) > Number(feita.Ordem)));
+    return seguinte && seguinte.Atividade_ID === atividade ? seguinte : null;
+  };
+  N.stockPara = function (atividade) {   // o que está à espera de uma etapa PRO-02 (processar) ou PRO-03 (embalar)
+    const bat = N.batches();
+    return N.saldos().filter(s => s.Batch_GUID && bat[s.Batch_GUID] && N.etapaDe(s.Item_ID, atividade, bat[s.Batch_GUID].Codigo_Externo))
+      .filter(s => atividade !== 'PRO-03' || !/^(SAC|CX)-/.test(bat[s.Batch_GUID].Codigo_Externo || ''))
+      .map(s => Object.assign({ batch: bat[s.Batch_GUID], etapa: N.etapaDe(s.Item_ID, atividade, bat[s.Batch_GUID].Codigo_Externo), rotulo: N.rotuloStock(s, bat) }, s));
+  };
+  // Embalar (D192): regista-se o que a balança deu, mesmo acima do que havia. `N.paraEmbalar(true)` traz também o que já foi todo embalado (saldo 0 ou negativo).
+  N.paraEmbalar = function (comEsgotados) {
+    const ha = N.stockPara('PRO-03');
+    if (!comEsgotados) return ha;
+    const bat = N.batches(), embalados = new Set((S.dados.esgotados || []).map(s => `${s.Item_ID}|${s.Lote_ID}|${s.Batch_GUID}`));
+    N.registosVivos().forEach(r => {
+      const pro3 = new Set(r.tabelas.Evento.filter(e => e.Atividade_ID === 'PRO-03').map(e => e.Evento_GUID));
+      r.tabelas.Movimento.forEach(m => { if (Number(m.Quantidade) < 0 && pro3.has(m.Evento_GUID)) embalados.add(`${m.Item_ID}|${m.Lote_ID}|${m.Batch_GUID}`); });
+    });
+    const out = [];
+    mapaSaldos().forEach((q, k) => {
+      const [i, l, b] = k.split('|');
+      if (q > EPS || !embalados.has(k) || !bat[b] || /^(SAC|CX)-/.test(bat[b].Codigo_Externo || '')) return;
+      const etapa = N.etapaDe(i, 'PRO-03', bat[b].Codigo_Externo), s = { Item_ID: i, Lote_ID: l, Batch_GUID: b, Qtd: Math.abs(q) > EPS ? r3(q) : 0, esgotado: true };
+      if (etapa) out.push(Object.assign({ batch: bat[b], etapa, rotulo: N.rotuloStock(s, bat) }, s));
+    });
+    return ha.concat(out);
+  };
+  // Alertas (D192): mostram a situação e sugerem uma observação; NUNCA impedem de gravar. A margem muda-se aqui, com o histórico.
+  N.MARGEM_ALERTA = 0.02;   // 2 %, a mesma das guias de transporte (TOL_GUIA do validador)
+  N.alertaEmbalar = function (f) {
+    const s = N.paraEmbalar(true).find(x => x.Batch_GUID === f.batch && x.Lote_ID === f.lote_stock);
+    if (!s) return '';
+    const total = r3((f.embalagens || []).reduce((a, e) => a + Math.max(0, (N.num(e.bruto) || 0) - (N.num(e.tara) || 0)), 0));
+    let entrou = Number(s.batch.Entrou) || 0;   // o que o lote tinha ao nascer: do escritório ou, se ainda não foi importado, dos registos deste aparelho
+    if (!entrou) S.registos.forEach(r => r.tabelas.Movimento.forEach(m => { if (m.Batch_GUID === s.Batch_GUID && m.Movimento_Tipo_ID === 'PRODUCAO' && Number(m.Quantidade) > 0) entrou += Number(m.Quantidade); }));
+    if (total - s.Qtd <= N.MARGEM_ALERTA * (entrou || total)) return '';
+    return `Havia ${N.fmt(Math.max(0, s.Qtd), 3)} kg por embalar e as embalagens de agora somam ${N.fmt(total, 3)} kg${s.Qtd < -EPS ? ` (antes já se tinham embalado ${N.fmt(-s.Qtd, 3)} kg a mais)` : ''}. A diferença pode vir de uma etapa anterior.`;
+  };
+  N.alertaContagem = function (f) {
+    const b = N.batches()[f.batch], cont = N.num(f.contado);
+    if (!b || cont == null || !/^(COL|SEP|SAC|CX)-/.test(b.Codigo_Externo || '')) return '';
+    const sist = N.saldo(f.item, f.lote, f.batch), un = (I.item[f.item] || {}).Unidade_ID || '';
+    if (!(sist - cont > N.MARGEM_ALERTA * sist)) return '';
+    return `O sistema tem ${N.fmt(sist, 3)} ${un} de ${b.Codigo_Externo} e contaram-se ${N.fmt(cont, 3)} ${un}: faltam ${N.fmt(sist - cont, 3)} ${un}. Confirmar a contagem; se se souber o motivo da diferença, escrevê-lo na observação.`;
+  };
+  // cubas reservadas (Lote_Item_Permitido): na separação, o resíduo só vai para as cubas que o têm na lista (refugo do cacau: CMP-005 e 006, D191)
+  N.cubaDoResiduo = (lote, item) => !Object.values(I.restricao).some(x => x.has(item)) || !!(I.restricao[lote] && I.restricao[lote].has(item));
+  // a etapa seguinte não começa antes de a anterior acabar (a mesma regra do validador, N38): sem isto, o escritório recusava o ficheiro inteiro.
+  // No Batch de uma separação, Data_Criacao é o início: pode ensacar-se enquanto ela dura (D191).
+  function depoisDaAnterior(s, data) {
+    const antes = String(s.batch.Data_Criacao || '').slice(0, 10);
+    exigir(!antes || data >= antes, `A data (${data}) é anterior à da etapa anterior de ${s.batch.Codigo_Externo || s.batch.Batch_Codigo} (${antes}).`);
+  }
+  N.processar = function (f) {
+    const s = N.stockPara('PRO-02').find(x => x.Batch_GUID === f.batch && x.Lote_ID === f.lote_stock);
+    exigir(s, 'Falta escolher o que vai ser processado.');
+    // etapa com código próprio (Separação do cacau, D190): pesam-se a entrada e o resíduo; a saída = entrada − resíduo.
+    // P80 (D195): o refugo pesa-se no recipiente; pesa-se também o recipiente vazio (tara) e o refugo é bruto − tara.
+    // (Sem residuo_bruto, o resíduo vem já líquido em residuo_kg: a quebra e os registos feitos com versões anteriores.)
+    const et = s.etapa, sep = !!et.Prefixo_Codigo, comTara = sep && f.residuo_bruto != null;
+    const resBruto = comTara ? N.num(f.residuo_bruto) : null, resTara = comTara ? N.num(f.residuo_tara) : null;
+    const residuo = comTara ? (resBruto > 0 && resTara != null ? r3(resBruto - resTara) : 0) : N.num(f.residuo_kg != null ? f.residuo_kg : f.casca_kg) || 0;
+    const itRes = et.Item_Residuo_ID || (/quebra/i.test(et.Etapa) ? 'MAT-RES-001' : '');
+    const entrada = sep ? N.num(f.peso_entrada) : s.Qtd, saida = sep ? r3((entrada || 0) - residuo) : N.num(f.peso_saida);
+    exigir(f.data_fim && f.data_fim >= f.data, 'A data de fim tem de ser igual ou depois da data de início.');
+    depoisDaAnterior(s, f.data);
+    if (sep) {
+      const nomeRes = N.nomeItem(itRes).toLowerCase();
+      exigir(entrada > 0, `Falta o peso à entrada da ${et.Etapa.toLowerCase()} (kg).`);
+      exigir(entrada <= s.Qtd + EPS, `Entram ${N.fmt(entrada, 3)} kg e só há ${N.fmt(s.Qtd)} kg desta colheita.`);
+      if (comTara) {
+        exigir(resBruto != null && resBruto >= 0, `Falta o peso bruto do ${nomeRes} (kg): pesado na balança, com o recipiente. Se não houve, escrever 0.`);
+        exigir(!(resBruto > 0) || (resTara != null && resTara >= 0), 'Falta a tara do recipiente do refugo (kg): o peso do recipiente vazio. Se se pesou sem recipiente, escrever 0.');
+        exigir(!(resBruto > 0) || resTara < resBruto, 'A tara do recipiente tem de ser menor do que o peso bruto do refugo.');
+      } else exigir(N.num(f.residuo_kg) != null, `Falta o peso de ${nomeRes} (kg), pesado na balança. Se não houve, escrever 0.`);
+      exigir(residuo >= 0 && residuo < entrada, 'O refugo tem de ser menor do que o peso à entrada.');
+      const dest = I.lote[f.residuo_destino];
+      exigir(!(residuo > 0) || !dest || dest.Lote_Tipo_ID !== 'CMP' || N.cubaDoResiduo(f.residuo_destino, itRes), `${f.residuo_destino} não aceita ${N.nomeItem(itRes)}: só as cubas reservadas ao cacau.`);
+    }
+    exigir(saida > 0, `Falta o peso à saída da etapa «${et.Etapa}» (kg).`);
+    exigir(!(residuo > 0) || itRes, `A etapa «${et.Etapa}» não tem resíduo.`);
+    const tipos = String(et.Lote_Tipos || '').split(',');
+    exigir(I.lote[f.local] && tipos.includes(I.lote[f.local].Lote_Tipo_ID), `A etapa «${et.Etapa}» faz-se num local do tipo ${et.Lote_Tipos}.`);
+    const itE = I.item[s.Item_ID], itS = I.item[et.Item_Saida_ID];
+    if (itE.Unidade_ID === 'kg') exigir(saida <= s.Qtd + 0.011, `Não pode sair mais (${N.fmt(saida)} kg) do que entrou (${N.fmt(s.Qtd)} kg).`);
+    const cod = s.batch.Codigo_Externo || s.batch.Batch_Codigo;
+    // ex.: SEP-2026-0007 (escreve-se na folha em papel); ao editar (D169) mantém o código que já tinha, como nos sacos (D149)
+    const fixo = sep && new RegExp(`^${et.Prefixo_Codigo}-${f.data.slice(0, 4)}-\\d{4}$`).test(f.codigo_fixo || '') ? f.codigo_fixo : '';
+    const novo = sep ? (fixo || proximaEmbalagem(et.Prefixo_Codigo, f.data.slice(0, 4))) : '';
+    const r = novoRegisto('processamento', sep ? `${et.Etapa} ${novo} de ${cod} · entrada ${N.fmt(entrada, 3)} kg · ${N.nomeItem(itRes).toLowerCase()} ${N.fmt(residuo, 3)} kg`
+      : `${et.Etapa} ${cod} · ${N.fmt(saida, 3)} kg de ${itS.Nome}`);
+    const ev = evento(r, { Data: f.data, Data_Fim: f.data_fim, Atividade_ID: 'PRO-02', Lote_ID: f.local, Equipa_ID: f.equipa || '', Quantidade_Executada: sep ? entrada : saida,
+      Unidade_ID: 'kg', Evento_Origem_GUID: s.batch.Evento_Criacao_GUID || '', Documento_Ref: novo || s.batch.Codigo_Externo || '', Observacao: `${et.Etapa}. ${f.obs || ''}`.trim() });
+    mov(r, ev, 'CONSUMO', s.Item_ID, s.Lote_ID, -entrada, { Batch_GUID: s.Batch_GUID });
+    const b = batch(r, ev, { Item_ID: itS.Item_ID, Variedade_ID: s.batch.Variedade_ID || '', Lote_Origem_ID: s.batch.Lote_Origem_ID || '',
+      Codigo_Externo: novo || s.batch.Codigo_Externo || '', Data_Criacao: sep ? f.data : f.data_fim });
+    mov(r, ev, 'PRODUCAO', itS.Item_ID, f.local, saida, { Batch_GUID: b.Batch_GUID });
+    const loteRes = f.residuo_destino || f.casca_destino || f.local;
+    if (residuo > 0) mov(r, ev, 'PRODUCAO', itRes, loteRes, residuo, { Lote_Origem_ID: s.batch.Lote_Origem_ID || '' });
+    // P80: o que se pesou fica em Medição (o líquido do refugo é o movimento); com listas sem estes parâmetros (biblioteca < v2.23) grava-se só o líquido
+    if (comTara && resBruto > 0 && I.param.RES_PESO_BRUTO && I.param.RES_TARA) {
+      med(r, ev, 'RES_PESO_BRUTO', resBruto, { Lote_ID: loteRes }); med(r, ev, 'RES_TARA', resTara, { Lote_ID: loteRes });
+    }
+    if (N.num(f.humidade) != null) med(r, ev, 'HUM', N.num(f.humidade), { Batch_GUID: b.Batch_GUID });
+    r.codigo = novo || cod;
+    return guardar(r);
+  };
+  N.embalar = function (f) {
+    const s = N.paraEmbalar(true).find(x => x.Batch_GUID === f.batch && x.Lote_ID === f.lote_stock);
+    exigir(s, 'Falta escolher o que vai ser embalado.');
+    const et = s.etapa, emb = (f.embalagens || []).map(e => ({ bruto: N.num(e.bruto), tara: N.num(e.tara) })).filter(e => e.bruto != null || e.tara != null);
+    exigir(emb.length, 'Falta pelo menos uma embalagem com peso bruto e tara.');
+    emb.forEach((e, i) => exigir(e.bruto > e.tara && e.tara > 0, `Embalagem ${i + 1}: o peso bruto tem de ser maior do que a tara, e a tara maior do que zero.`));
+    const total = emb.reduce((a, e) => a + (e.bruto - e.tara), 0);
+    depoisDaAnterior(s, f.data);
+    // D192: o peso das embalagens é medido; não se recusa por passar do que havia (N.alertaEmbalar mostra-o e o validador dá aviso)
+    const pre = et.Prefixo_Codigo || 'SAC', itS = I.item[et.Item_Saida_ID], col = s.batch.Codigo_Externo || s.batch.Batch_Codigo;
+    const guarda = f.guardado || '';   // «Guardado em» (D168): o evento fica no local da embalagem; o saco nasce já no local onde fica guardado
+    exigir(!guarda || I.lote[guarda], 'O local onde fica guardado não existe.');
+    const r = novoRegisto('embalagem', '');
+    r.codigos = [];
+    // ao editar (D169), os sacos/caixas mantêm os códigos que já tinham (podem estar impressos); só os a mais levam número novo
+    const fixos = (f.codigos_fixos || []).filter(x => new RegExp(`^${pre}-${f.data.slice(0, 4)}-\\d{4}$`).test(x));
+    emb.forEach((e, i) => {
+      const liq = r3(e.bruto - e.tara), cod = fixos[i] || proximaEmbalagem(pre, f.data.slice(0, 4));
+      const ev = evento(r, { Data: f.data, Atividade_ID: 'PRO-03', Lote_ID: s.Lote_ID, Quantidade_Executada: liq, Unidade_ID: 'kg', Documento_Ref: cod,
+        Evento_Origem_GUID: s.batch.Evento_Criacao_GUID || '', Observacao: f.obs || '' });
+      const b = batch(r, ev, { Item_ID: itS.Item_ID, Variedade_ID: s.batch.Variedade_ID || '', Lote_Origem_ID: s.batch.Lote_Origem_ID || '', Codigo_Externo: cod });
+      mov(r, ev, 'CONSUMO', s.Item_ID, s.Lote_ID, -liq, { Batch_GUID: s.Batch_GUID }, true);
+      mov(r, ev, 'PRODUCAO', itS.Item_ID, guarda || s.Lote_ID, liq, { Batch_GUID: b.Batch_GUID });
+      med(r, ev, 'EMB_PESO_BRUTO', e.bruto, { Batch_GUID: b.Batch_GUID });
+      med(r, ev, 'EMB_TARA', e.tara, { Batch_GUID: b.Batch_GUID });
+      r.codigos.push(cod);
+    });
+    r.resumo = `Embalagem de ${col}: ${r.codigos[0]}${r.codigos.length > 1 ? ' a ' + r.codigos[r.codigos.length - 1] : ''} · ${N.fmt(total)} kg${guarda && guarda !== s.Lote_ID ? ' · guardado em ' + guarda : ''}`;
+    return guardar(r);
+  };
+
+  // ---------------------------------------------------------------- guias de transporte
+  N.guia = function (f) {
+    let numero = String(f.numero || '').trim().toUpperCase() || N.proximoDocumento('GT', false);
+    // melhoria 5: o número é o automático; só uma guia já feita no bloco de papel leva o número do bloco, no formato MML-GT-NNN (D155)
+    const daApp = numero.startsWith(`${(I.docTipo.GT || {}).Prefixo_Numero || 'MML-GT-'}${tablet()}-`.toUpperCase());
+    exigir(daApp || N.PAPEL_GT.test(numero), `O número ${numero} não é válido: o automático é ${N.proximoDocumento('GT', false)}; uma guia do bloco de papel escreve-se MML-GT-NNN (3 algarismos, ex.: MML-GT-020).`);
+    documentoLivre('GT', numero);
+    exigir(I.lote[f.origem], 'Falta a origem.');
+    const interno = !!f.destino_lote;
+    exigir(interno ? I.lote[f.destino_lote] : String(f.destino_texto || '').trim(), 'Falta o destino.');
+    exigir(!interno || f.destino_lote !== f.origem, 'A origem e o destino são o mesmo local.');
+    const stock = (f.linhas_stock || []).map(l => Object.assign({}, l, { qtd: N.num(l.qtd) })).filter(l => l.qtd > 0);
+    const livres = (f.linhas_livres || []).map(l => Object.assign({}, l, { qtd: N.num(l.qtd) })).filter(l => String(l.descricao || '').trim() && l.qtd > 0);
+    exigir(stock.length + livres.length, 'A guia não tem produtos: indicar pelo menos uma quantidade.');
+    const bat = N.batches(), r = novoRegisto('guia', `Guia ${numero} · ${f.origem} → ${interno ? f.destino_lote : f.destino_texto}`);
+    const d = { Documento_GUID: N.uuid(), Documento_Tipo_ID: 'GT', Numero: numero, Data: f.data, Estado: interno ? 'Emitido' : 'Recebido',
+      Finalidade: f.finalidade || (interno ? 'Interno' : 'Venda'), Lote_Origem_ID: f.origem, Lote_Destino_ID: interno ? f.destino_lote : '',
+      Destino_Texto: interno ? '' : String(f.destino_texto).trim(), Entidade: f.entidade || '', Entidade_NIF: f.nif || '', Equipamento_ID: f.equipamento || '',
+      Matricula: f.equipamento ? '' : (f.matricula || ''), Motorista_N_Mec: f.motorista || '', Transportador: f.transportador || '', Hora_Saida: f.hora_saida || '',
+      Expedido_Por: S.cfg.n_mec || '', Observacao: f.obs || '', Criado_Em: N.agora(), Criado_Por: S.cfg.n_mec || '', Dispositivo_ID: tablet() };
+    r.tabelas.Documento.push(d);
+    const ev = evento(r, { Data: f.data, Hora_Inicio: f.hora_saida || '', Atividade_ID: 'LOG-02', Lote_ID: f.origem, Quantidade_Executada: 1, Unidade_ID: 'viagem',
+      Documento_Ref: numero, Documento_GUID: d.Documento_GUID, Observacao: f.obs || '' });
+    if (f.equipamento) r.tabelas.Evento_Equipamento.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Equipamento_ID: f.equipamento,
+      Operador_N_Mec: f.motorista || '', Hora: f.hora_saida || '' });
+    let n = 0;
+    stock.forEach(l => {
+      const it = I.item[l.Item_ID], b = bat[l.Batch_GUID];
+      mov(r, ev, (!interno && d.Finalidade === 'Venda') ? 'VENDA' : 'TRANSF_SAI', l.Item_ID, f.origem, -l.qtd, { Batch_GUID: l.Batch_GUID || '' });
+      r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: ++n, Item_ID: l.Item_ID,
+        Descricao: `${it.Nome}${b ? ' ' + (b.Codigo_Externo || b.Batch_Codigo) : ''}`, Batch_GUID: l.Batch_GUID || '', Quantidade: l.qtd, Unidade_ID: it.Unidade_ID,
+        Peso_kg: it.Unidade_ID === 'kg' ? l.qtd : (N.num(l.peso_kg) || '') });
+    });
+    livres.forEach(l => r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: ++n, Item_ID: '', Descricao: String(l.descricao).trim(),
+      Batch_GUID: '', Quantidade: l.qtd, Unidade_ID: l.unidade || '', Peso_kg: N.num(l.peso_kg) || '' }));
+    usarDocumento('GT', numero);
+    r.codigo = numero;
+    return guardar(r);
+  };
+  N.guiasAbertas = function () {
+    const recebidas = new Set();
+    S.registos.forEach(r => r.atualizar.Documento.forEach(u => { if (u.Estado === 'Recebido') recebidas.add(u.Documento_GUID); }));
+    const out = (S.dados.guias_abertas || []).slice();
+    N.registosVivos().forEach(r => r.tabelas.Documento.forEach(d => {
+      if (['GT', 'GSM'].includes(d.Documento_Tipo_ID) && d.Estado === 'Emitido') out.push(Object.assign({}, d, { linhas: r.tabelas.Documento_Linha.filter(l => l.Documento_GUID === d.Documento_GUID) }));
+    }));
+    return out.filter(d => d.Lote_Destino_ID && !recebidas.has(d.Documento_GUID));
+  };
+  N.receberGuia = function (f) {
+    const d = N.guiasAbertas().find(x => x.Documento_GUID === f.documento);
+    exigir(d, 'Falta escolher a guia.');
+    exigir(f.data >= String(d.Data).slice(0, 10), 'A receção não pode ser antes da data da guia.');
+    const r = novoRegisto('rececao', `Receção da guia ${d.Numero} em ${d.Lote_Destino_ID}`);
+    const ev = evento(r, { Data: f.data, Hora_Inicio: f.hora_chegada || '', Atividade_ID: 'LOG-02', Lote_ID: d.Lote_Destino_ID, Quantidade_Executada: 1, Unidade_ID: 'viagem',
+      Documento_Ref: d.Numero, Documento_GUID: d.Documento_GUID, Observacao: f.obs || '' });
+    (d.linhas || []).forEach(l => {
+      const q = N.num((f.recebido || {})[l.Linha_GUID]);
+      exigir(q != null && q >= 0, `Falta a quantidade recebida de «${l.Descricao || l.Item_ID}».`);
+      exigir(q <= Number(l.Quantidade) + 0.0005, `Recebido (${q}) maior do que o expedido (${l.Quantidade}) em «${l.Descricao || l.Item_ID}».`);
+      r.atualizar.Documento_Linha.push({ Linha_GUID: l.Linha_GUID, Quantidade_Recebida: q });
+      if (l.Item_ID && q > 0) {   // entrada no destino, sem verificação de stock (o stock está em trânsito)
+        const it = I.item[l.Item_ID];
+        exigir(I.perm.has(`LOG-02|TRANSF_ENT|${it.Item_Tipo_ID}`), `Não é possível receber ${it.Nome} por esta via.`);
+        r.tabelas.Movimento.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Item_ID: l.Item_ID, Batch_GUID: l.Batch_GUID || '', Lote_ID: d.Lote_Destino_ID,
+          Movimento_Tipo_ID: 'TRANSF_ENT', Quantidade: r3(q), Unidade_ID: it.Unidade_ID });
+      }
+    });
+    r.atualizar.Documento.push({ Documento_GUID: d.Documento_GUID, Estado: 'Recebido', Recebido_Por: S.cfg.n_mec || '', Recebido_Em: f.data, Hora_Chegada: f.hora_chegada || '' });
+    return guardar(r);
+  };
+
+  // ---------------------------------------------------------------- combustível
+  N.locaisCombustivel = () => Object.values(I.lote).filter(l => l.Lote_Tipo_ID === 'BID' || (l.Lote_Tipo_ID === 'DEP' && /ombust/i.test(l.Nome || '')));
+  N.combustiveis = () => Object.values(I.item).filter(i => i.Item_Tipo_ID === 'MAT-COM');
+  N.abastecer = function (f) {
+    const q = N.num(f.litros), it = I.item[f.combustivel];
+    exigir(it, 'Falta escolher o combustível.');
+    exigir(q > 0, 'Faltam os litros.');
+    exigir(f.equipamento || String(f.finalidade || '').trim(), 'Indicar a máquina ou, se não houver, para que foi o combustível.');
+    // melhoria 2: máquina com conta-km ou conta-horas → leitura obrigatória, > 0 e nunca abaixo da última conhecida (médias de consumo)
+    const uc = f.equipamento ? N.unidadeContador(f.equipamento) : '', cont = N.num(f.contador);
+    if (uc) {
+      exigir(cont != null, `Falta a leitura do ${N.nomeContador(uc)} (${uc}) de ${f.equipamento}: é precisa para as médias de consumo.`);
+      exigir(cont > 0, `A leitura do ${N.nomeContador(uc)} não pode ser 0.`);
+      const ult = N.ultimoContador(f.equipamento, f.data);
+      if (ult) exigir(cont + EPS >= ult.valor, `A leitura (${N.fmt(cont)} ${uc}) é menor do que a última conhecida de ${f.equipamento} (${N.fmt(ult.valor)} ${uc} em ${ult.data}). Confirmar o ${N.nomeContador(uc)}.`);
+    }
+    const r = novoRegisto('abastecimento', `Abastecimento: ${N.fmt(q)} L de ${it.Nome} · ${f.equipamento || f.finalidade} · de ${f.origem}`);
+    const ev = evento(r, { Data: f.data, Hora_Inicio: f.hora || '', Atividade_ID: 'LOG-03', Lote_ID: f.origem, Quantidade_Executada: q, Unidade_ID: 'L', Observacao: f.obs || '' });
+    mov(r, ev, 'CONSUMO', it.Item_ID, f.origem, -q, { Equipamento_ID: f.equipamento || '', Observacao: f.equipamento ? '' : String(f.finalidade).trim() });
+    if (f.equipamento) r.tabelas.Evento_Equipamento.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Equipamento_ID: f.equipamento, Operador_N_Mec: f.operador || '',
+      Hora: f.hora || '', Contador: N.num(f.contador) == null ? '' : N.num(f.contador), Deposito_Cheio: f.cheio ? 'S' : 'N' });
+    return guardar(r);
+  };
+  N.entradaCombustivel = function (f) {
+    const q = N.num(f.litros), it = I.item[f.combustivel];
+    exigir(it, 'Falta escolher o combustível.');
+    exigir(q > 0, 'Faltam os litros recebidos.');
+    exigir(I.docTipo[f.doc_tipo] && String(f.doc_numero || '').trim(), 'Falta o tipo e o número da guia ou da fatura.');
+    exigir(I.lote[f.destino], 'Falta o destino (depósito ou bidão).');
+    const deDeposito = !!f.origem_lote;
+    exigir(deDeposito || String(f.origem_texto || '').trim(), 'Falta a origem (fornecedor ou depósito).');
+    exigir(!deDeposito || f.origem_lote !== f.destino, 'A origem e o destino são o mesmo.');
+    if (I.lote[f.destino].Lote_Tipo_ID === 'BID') {
+      const outro = N.saldos().find(s => s.Lote_ID === f.destino && I.item[s.Item_ID] && I.item[s.Item_ID].Item_Tipo_ID === 'MAT-COM' && s.Item_ID !== it.Item_ID);
+      exigir(!outro, `O bidão ${f.destino} tem ${N.nomeItem(outro && outro.Item_ID)}: proibido misturar combustíveis.`);
+    }
+    documentoLivre(f.doc_tipo, f.doc_numero);
+    const r = novoRegisto('combustivel', `Entrada de ${N.fmt(q)} L de ${it.Nome} em ${f.destino} · ${f.doc_tipo} ${f.doc_numero}`);
+    const d = { Documento_GUID: N.uuid(), Documento_Tipo_ID: f.doc_tipo, Numero: String(f.doc_numero).trim(), Data: f.doc_data || f.data, Estado: 'Recebido', Finalidade: 'Interno',
+      Lote_Origem_ID: deDeposito ? f.origem_lote : '', Origem_Texto: deDeposito ? '' : String(f.origem_texto).trim(), Lote_Destino_ID: f.destino,
+      Recebido_Por: S.cfg.n_mec || '', Recebido_Em: f.data, Observacao: f.obs || '', Criado_Em: N.agora(), Criado_Por: S.cfg.n_mec || '', Dispositivo_ID: tablet() };
+    r.tabelas.Documento.push(d);
+    const qDoc = N.num(f.litros_documento) || q;
+    r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: 1, Item_ID: it.Item_ID, Descricao: it.Nome, Batch_GUID: '',
+      Quantidade: qDoc, Unidade_ID: 'L', Quantidade_Recebida: q });
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'LOG-03', Lote_ID: f.destino, Quantidade_Executada: q, Unidade_ID: 'L', Documento_Ref: `${f.doc_tipo} ${d.Numero}`,
+      Documento_GUID: d.Documento_GUID, Observacao: f.obs || '' });
+    if (deDeposito) { mov(r, ev, 'TRANSF_SAI', it.Item_ID, f.origem_lote, -q); mov(r, ev, 'TRANSF_ENT', it.Item_ID, f.destino, q); }
+    else mov(r, ev, 'RECECAO', it.Item_ID, f.destino, q);
+    return guardar(r);
+  };
+  N.saldoCombustivel = lote => N.saldos().filter(s => s.Lote_ID === lote && (I.item[s.Item_ID] || {}).Item_Tipo_ID === 'MAT-COM').reduce((a, s) => a + s.Qtd, 0);
+  N.conferencia = function (f) {
+    const q = N.num(f.litros);
+    exigir(q != null && q >= 0, 'Faltam os litros medidos.');
+    const teorico = N.saldoCombustivel(f.local);
+    const r = novoRegisto('conferencia', `Conferência de ${f.local}: medidos ${N.fmt(q)} L (saldo no sistema ${N.fmt(teorico)} L)`);
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'LOG-04', Lote_ID: f.local, Quantidade_Executada: 1, Unidade_ID: 'un', Observacao: f.obs || '' });
+    med(r, ev, 'NIVEL_FISICO', q);
+    r.diferenca = r3(q - teorico);
+    return guardar(r);
+  };
+
+  // ---------------------------------------------------------------- qualquer atividade (formulário genérico pela biblioteca)
+  N.tiposMovimento = ativ => [...new Set((S.dados.tabelas.Atividade_Permissao || []).filter(p => p.Atividade_ID === ativ).map(p => p.Movimento_Tipo_ID))];
+  N.itensPara = (ativ, tipo) => Object.values(I.item).filter(i => I.perm.has(`${ativ}|${tipo}|${i.Item_Tipo_ID}`)).sort((a, b) => a.Nome.localeCompare(b.Nome, 'pt'));
+  // atividades que o formulário genérico não consegue gravar como o validador exige: só pelo ecrã guiado
+  N.SO_ECRA_PROPRIO = { 'VIV-06': 'Enxertia' };
+  N.atividade = function (f) {
+    const a = I.ativ[f.atividade];
+    exigir(a, 'Falta escolher a atividade.');
+    exigir(!N.SO_ECRA_PROPRIO[a.Atividade_ID], `«${a.Nome}» regista-se no ecrã «${N.SO_ECRA_PROPRIO[a.Atividade_ID]}» (precisa das duas origens, D160).`);
+    const tipos = String(a.Lote_Tipos_Permitidos || '').split(',').filter(Boolean);
+    exigir(I.lote[f.lote] && (!tipos.length || tipos.includes(I.lote[f.lote].Lote_Tipo_ID)), `«${a.Nome}» regista-se num local do tipo ${a.Lote_Tipos_Permitidos || 'qualquer'}.`);
+    const movs = (f.movimentos || []).filter(m => m.item && N.num(m.qtd) > 0), maqs = (f.maquinas || []).filter(m => m.equipamento);
+    const meds = (f.medicoes || []).filter(m => m.parametro && N.num(m.valor) != null);
+    exigir(a.Sec_Movimento !== 'O' || movs.length, `«${a.Nome}» precisa de pelo menos um material ou produto.`);
+    exigir(a.Sec_Equipamento !== 'O' || maqs.length, `«${a.Nome}» precisa de pelo menos uma máquina.`);
+    exigir(a.Sec_Medicao !== 'O' || meds.length, `«${a.Nome}» precisa de pelo menos uma medição.`);
+    // as mesmas obrigatoriedades do validador (N28): o que a app grava, o importador aceita
+    const estE = (f.estados_equip || []).filter(x => x.equipamento && x.valor), estA = (f.estados_arvore || []).filter(x => x.arvore && x.atributo && String(x.valor || '').trim());
+    const oc = f.ocorrencia && String(f.ocorrencia.descricao || '').trim() ? f.ocorrencia : null;
+    exigir(a.Sec_Estado_Equip !== 'O' || Object.keys(I.estEquip).length, 'As listas deste aparelho são antigas (sem os estados das máquinas): atualizar as listas.');
+    exigir(a.Sec_Estado_Equip !== 'O' || estE.length, `«${a.Nome}» precisa do estado da máquina no fim do trabalho.`);
+    exigir(a.Sec_Ocorrencia !== 'O' || oc, `«${a.Nome}» precisa da descrição do problema ou da avaria.`);
+    exigir(a.Sec_Estado_Arvore !== 'O' || estA.length, `«${a.Nome}» precisa do estado de pelo menos uma árvore.`);
+    estE.forEach(x => { exigir(I.equip[x.equipamento], `A máquina ${x.equipamento} não existe.`); exigir(I.estEquip[x.valor], `O estado ${x.valor} não existe.`); });
+    estA.forEach(x => {
+      const arv = I.arvore[x.arvore], at = I.atributo[x.atributo];
+      exigir(arv, `A árvore ${x.arvore} não existe.`);
+      exigir(arv.Lote_ID === f.lote, `A árvore ${x.arvore} não é do local ${f.lote}.`);
+      exigir(at && at.Aplica_A === 'Arvore', `O atributo ${x.atributo} não se aplica a árvores.`);
+      const lista = String(at.Lista_Valores || '').split(',').filter(Boolean);
+      exigir(!lista.length || lista.includes(String(x.valor).trim()), `«${at.Nome}» aceita só: ${lista.join(', ')}.`);
+    });
+    if (f.hora_ini && f.hora_fim) exigir(f.hora_fim >= f.hora_ini, 'A hora de fim é antes da hora de início.');
+    // D186: quadrados escolhidos no desenho do lote → a área sai deles (e fica guardada a lista, para o progresso)
+    const quads = [...new Set((f.quadrados || []).filter(Boolean))];
+    let quadTxt = '';
+    if (quads.length) {
+      const g = N.grelha(f.lote);
+      exigir(g, `O lote ${f.lote} não tem desenho com quadrados.`);
+      exigir(['ha', 'm2'].includes(a.Unidade_Principal), `«${a.Nome}» não se mede em área: os quadrados não servem aqui.`);
+      const validos = new Set(g.quadrados.map(N.codQuadrado));
+      const maus = quads.filter(c => !validos.has(c));
+      exigir(!maus.length, `Quadrados que não são do lote ${f.lote}: ${maus.slice(0, 5).join(', ')}.`);
+      const ha = N.areaQuadrados(f.lote, quads);
+      f = Object.assign({}, f, { quantidade: a.Unidade_Principal === 'ha' ? ha : Math.round(ha * 10000) });
+      quadTxt = `${g.lado}m:${quads.sort().join(',')}`;
+    }
+    exigir(!f.ciclo_novo || quads.length, '«Recomeçar o lote» precisa dos quadrados feitos hoje.');
+    // P75 (D195): nas atividades de área a área sai só dos quadrados. Sem quadrados não se grava área (num local sem desenho, como os
+    // corredores CLT, conta como feito o local inteiro), exceto fora dos lotes (local FAZ, ex.: mecanização para a comunidade, CAM-07)
+    if (['ha', 'm2'].includes(a.Unidade_Principal) && !quads.length && !N.areaAMao(f.lote)) f = Object.assign({}, f, { quantidade: '' });
+    const q = N.num(f.quantidade);
+    // melhoria 10: área em ha, nunca acima da área do lote (a mesma regra do validador, N44)
+    const area = ['ha', 'm2'].includes(a.Unidade_Principal) ? N.areaLote(f.lote) : null;
+    if (area != null && q != null) exigir((a.Unidade_Principal === 'ha' ? q : q / 10000) <= area + EPS, `${N.fmt(q, 4)} ${a.Unidade_Principal} é mais do que a área do lote ${f.lote} (${N.fmt(area, 4)} ha).`);
+    // melhoria 6: no formulário «Outra atividade» uma baixa (morreram, estragou, abate) diz sempre a causa (os ecrãs guiados, ex.: tubos rejeitados no Biopot, não)
+    if (f.causa_nas_baixas) movs.forEach(m => { if (['PERDA', 'ABATE'].includes(m.tipo)) exigir(String(m.obs || '').trim(), `Falta a causa da baixa de ${N.nomeItem(m.item)} (ex.: partiu-se, roubada, morreram com a seca).`); });
+    const r = novoRegisto('atividade', `${a.Nome_App || a.Nome} · ${f.lote}${q ? ' · ' + N.fmt(q) + ' ' + (a.Unidade_Principal || '') : ''}`);
+    const ev = evento(r, { Data: f.data, Hora_Inicio: f.hora_ini || '', Hora_Fim: f.hora_fim || '', Atividade_ID: a.Atividade_ID, Lote_ID: f.lote, Equipa_ID: f.equipa || '',
+      Quantidade_Executada: q == null ? '' : q, Unidade_ID: q == null ? '' : (a.Unidade_Principal || ''), N_Trabalhadores: N.num(f.n_trab) || '',
+      Estado_Tarefa: f.estado || 'Concluída', Documento_Ref: f.documento || '', Observacao: f.obs || '',
+      Quadrados: quadTxt, Ciclo_Novo: quadTxt && f.ciclo_novo ? 'S' : '' });
+    movs.forEach(m => {
+      const it = I.item[m.item], sinal = Number((I.movTipo[m.tipo] || {}).Sinal) || 1, rastreado = N.sim((I.itemTipo[it.Item_Tipo_ID] || {}).Rastreado_por_Batch);
+      let bg = m.batch || '';
+      if (rastreado && !bg && sinal > 0) {   // o lote de origem só existe se o produto nasce aqui (colheita, cuba); um derivado de outros Batches herda-o pela genealogia (N15)
+        const nasceAqui = m.tipo === 'PRODUCAO' && !movs.some(x => x.batch && (Number((I.movTipo[x.tipo] || {}).Sinal) || 1) < 0);
+        bg = batch(r, ev, { Item_ID: it.Item_ID, Lote_Origem_ID: nasceAqui ? f.lote : '', Fornecedor: m.fornecedor || '' }).Batch_GUID;
+      }
+      mov(r, ev, m.tipo, m.item, m.lote || f.lote, sinal * N.num(m.qtd), { Batch_GUID: bg, Equipamento_ID: m.equipamento || '', Observacao: m.obs || '' });
+    });
+    maqs.forEach(m => r.tabelas.Evento_Equipamento.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Equipamento_ID: m.equipamento, Operador_N_Mec: m.operador || '',
+      Contador: N.num(m.contador) == null ? '' : N.num(m.contador), Horas_Trabalhadas: N.num(m.horas) == null ? '' : N.num(m.horas),
+      Horas_Paradas: N.num(m.paradas) == null ? '' : N.num(m.paradas), Horas_Avaria: N.num(m.avaria) == null ? '' : N.num(m.avaria) }));
+    meds.forEach(m => med(r, ev, m.parametro, N.num(m.valor), { Especie_ID: m.especie || '' }));
+    if (oc) r.tabelas.Ocorrencia.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID,
+      Equipamento_ID: oc.equipamento || (maqs[0] || {}).equipamento || '', Ocorrencia_Tipo_ID: oc.tipo || 'OUTRA', Descricao: String(oc.descricao).trim(),
+      Duracao_h: N.num(oc.horas) == null ? '' : N.num(oc.horas) });
+    estE.forEach(x => r.tabelas.Equipamento_Estado.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Equipamento_ID: x.equipamento, Atributo: 'Estado', Valor: x.valor }));
+    estA.forEach(x => r.tabelas.Arvore_Estado.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Arvore_ID: x.arvore, Atributo: x.atributo, Valor: String(x.valor).trim() }));
+    return guardar(r);
+  };
+
+  // ---------------------------------------------------------------- enxertia do cacau (D160): garfos comprados e enxertia
+  // Garfos (ramos) comprados: entram com Batch próprio (fornecedor, variedade e guia ou fatura). É a «copa» da muda enxertada.
+  N.garfos = function (f) {
+    const it = I.item[f.item || 'GAR-001'], q = N.num(f.qtd);
+    exigir(it && it.Item_Tipo_ID === 'GAR', 'Os garfos não estão na biblioteca: atualizar as listas.');
+    exigir(q > 0, 'Faltam os garfos recebidos.');
+    exigir(I.vari[f.variedade] && I.vari[f.variedade].Especie_ID === it.Especie_ID, 'Falta a variedade dos garfos (clone), da mesma espécie.');
+    exigir(String(f.fornecedor || '').trim(), 'Falta o fornecedor dos garfos.');
+    exigir(I.docTipo[f.doc_tipo] && String(f.doc_numero || '').trim(), 'Falta o tipo e o número da guia ou da fatura.');
+    exigir(I.lote[f.lote] && ['ARM', 'CFS', 'DEP', 'VIV'].includes(I.lote[f.lote].Lote_Tipo_ID), 'Os garfos recebem-se num armazém, cofre, depósito ou viveiro.');
+    documentoLivre(f.doc_tipo, f.doc_numero);
+    const r = novoRegisto('garfos', `Garfos recebidos · ${N.fmt(q, 3)} ${it.Unidade_ID} de ${it.Nome} · ${f.doc_tipo} ${String(f.doc_numero).trim()}`);
+    const d = { Documento_GUID: N.uuid(), Documento_Tipo_ID: f.doc_tipo, Numero: String(f.doc_numero).trim(), Data: f.doc_data || f.data, Estado: 'Recebido', Finalidade: 'Interno',
+      Origem_Texto: String(f.fornecedor).trim(), Lote_Destino_ID: f.lote, Recebido_Por: S.cfg.n_mec || '', Recebido_Em: f.data, Observacao: f.obs || '',
+      Criado_Em: N.agora(), Criado_Por: S.cfg.n_mec || '', Dispositivo_ID: tablet() };
+    r.tabelas.Documento.push(d);
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'LOG-01', Lote_ID: f.lote, Quantidade_Executada: q, Unidade_ID: it.Unidade_ID, Documento_Ref: `${f.doc_tipo} ${d.Numero}`,
+      Documento_GUID: d.Documento_GUID, Observacao: f.obs || '' });
+    const b = batch(r, ev, { Item_ID: it.Item_ID, Variedade_ID: f.variedade, Lote_Origem_ID: '', Fornecedor: String(f.fornecedor).trim() });
+    mov(r, ev, 'RECECAO', it.Item_ID, f.lote, q, { Batch_GUID: b.Batch_GUID });
+    r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: 1, Item_ID: it.Item_ID, Descricao: it.Nome, Batch_GUID: b.Batch_GUID,
+      Quantidade: q, Unidade_ID: it.Unidade_ID, Quantidade_Recebida: q });
+    r.codigo = b.Batch_Codigo;
+    return guardar(r);
+  };
+  // Enxertia (VIV-06): consome mudas porta-enxerto (a raiz) e garfos (a copa) e produz um Batch novo de mudas enxertadas, com a variedade do garfo.
+  // As duas origens ficam ligadas pelos pais do Batch (genealogia): porta-enxerto -> sementes -> árvore-mãe; garfo -> fornecedor e variedade.
+  N.enxertia = function (f) {
+    const bat = N.batches(), bp = bat[f.porta_batch], bg = bat[f.garfo_batch], n = N.num(f.enxertados), gu = N.num(f.garfos_usados), gp = N.num(f.garfos_perdidos) || 0;
+    exigir(I.ativ['VIV-06'], 'A atividade de enxertia não está na biblioteca: atualizar as listas.');
+    exigir(I.lote[f.lote] && ['VIV', 'EST'].includes(I.lote[f.lote].Lote_Tipo_ID), 'A enxertia faz-se numa estufa ou num viveiro.');
+    exigir(bp && (I.item[bp.Item_ID] || {}).Item_Tipo_ID === 'MUD', 'Falta escolher as mudas que servem de porta-enxerto.');
+    exigir(bg && (I.item[bg.Item_ID] || {}).Item_Tipo_ID === 'GAR', 'Falta escolher os garfos.');
+    exigir(n > 0, 'Falta o número de plantas enxertadas.');
+    exigir(gu > 0, 'Falta o número de garfos usados.');
+    exigir(bg.Variedade_ID, 'Os garfos escolhidos não têm variedade.');
+    const esp = I.item[bp.Item_ID].Especie_ID;
+    exigir(esp && esp === I.item[bg.Item_ID].Especie_ID, 'O garfo e o porta-enxerto têm de ser da mesma espécie.');
+    const saida = Object.values(I.item).find(i => i.Item_Tipo_ID === 'MUD' && i.Especie_ID === esp && /enxertad/i.test(i.Nome) && N.sim(i.Ativo == null ? 'S' : i.Ativo));
+    exigir(saida, 'Falta na biblioteca o item das mudas enxertadas desta espécie.');
+    const r = novoRegisto('enxertia', `Enxertia · ${N.fmt(n, 3)} plantas ${I.vari[bg.Variedade_ID].Nome_Oficial} em ${f.lote}`);
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'VIV-06', Lote_ID: f.lote, Equipa_ID: f.equipa || '', Quantidade_Executada: n, Unidade_ID: 'un',
+      N_Trabalhadores: N.num(f.n_trab) || '', Observacao: f.obs || '' });
+    const nb = batch(r, ev, { Item_ID: saida.Item_ID, Variedade_ID: bg.Variedade_ID, Lote_Origem_ID: '' });
+    mov(r, ev, 'CONSUMO', bp.Item_ID, f.porta_lote, -n, { Batch_GUID: bp.Batch_GUID });
+    mov(r, ev, 'CONSUMO', bg.Item_ID, f.garfo_lote, -gu, { Batch_GUID: bg.Batch_GUID });
+    if (gp > 0) mov(r, ev, 'PERDA', bg.Item_ID, f.garfo_lote, -gp, { Batch_GUID: bg.Batch_GUID });
+    mov(r, ev, 'PRODUCAO', saida.Item_ID, f.lote, n, { Batch_GUID: nb.Batch_GUID });
+    r.codigo = nb.Batch_Codigo;
+    return guardar(r);
+  };
+
+  // Inventário de mudas (VIV-03, correção de stock): põe no stock as mudas que já existem (porta-enxerto ou já enxertadas), com Batch e, se se souber, a variedade.
+  // A origem das que já existiam não é conhecida: o Batch fica sem pais e marcado como estimado quando a contagem é aproximada.
+  N.mudasInventario = function (f) {
+    const it = I.item[f.item], q = N.num(f.qtd);
+    exigir(it && it.Item_Tipo_ID === 'MUD', 'Falta escolher as mudas.');
+    exigir(q > 0, 'Falta o número de mudas contadas.');
+    exigir(I.lote[f.lote] && ['VIV', 'EST'].includes(I.lote[f.lote].Lote_Tipo_ID), 'As mudas contam-se numa estufa ou num viveiro.');
+    exigir(!f.variedade || (I.vari[f.variedade] && I.vari[f.variedade].Especie_ID === it.Especie_ID), 'A variedade não é da espécie destas mudas.');
+    const r = novoRegisto('inventario_mudas', `Inventário de mudas · ${N.fmt(q, 3)} ${it.Nome} em ${f.lote}`);
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'VIV-03', Lote_ID: f.lote, Quantidade_Executada: q, Unidade_ID: 'un', Observacao: f.obs || 'Contagem inicial (origem anterior ao sistema)' });
+    const b = batch(r, ev, { Item_ID: it.Item_ID, Variedade_ID: f.variedade || '', Lote_Origem_ID: '', Estimado: f.estimado ? 'S' : 'N' });
+    mov(r, ev, 'CORRECAO', it.Item_ID, f.lote, q, { Batch_GUID: b.Batch_GUID });
+    r.codigo = b.Batch_Codigo;
+    return guardar(r);
+  };
+
+  // Contagem de stock (LOG-04, D165): regista-se o que se contou (o facto); a app grava a diferença para o que o sistema tem (CORRECAO, + ou −).
+  // Sem diferença fica só o evento: prova de que se contou. Num item rastreado conta-se um lote de produção de cada vez;
+  // «encontrado sem registo» (f.batch = '__novo') cria um Batch novo, sem pais (origem desconhecida), como no inventário de mudas.
+  N.contagem = function (f) {
+    const it = I.item[f.item], cont = N.num(f.contado);
+    exigir(it, 'Falta escolher o material ou produto.');
+    exigir(I.perm.has(`LOG-04|CORRECAO|${it.Item_Tipo_ID}`), `${it.Nome} não se conta no inventário.`);
+    exigir(cont != null && cont >= 0, 'Falta a quantidade contada.');
+    const rast = N.sim((I.itemTipo[it.Item_Tipo_ID] || {}).Rastreado_por_Batch), novo = f.batch === '__novo';
+    exigir(!rast || f.batch, 'Escolher o lote de produção que se contou (ou «encontrado sem registo»).');
+    exigir(!novo || cont > 0, 'Um lote encontrado sem registo tem de ter quantidade.');
+    const sist = novo ? 0 : N.saldo(it.Item_ID, f.lote, rast ? f.batch : ''), dif = r3(cont - sist), un = it.Unidade_ID || '';
+    const r = novoRegisto('contagem', `Contagem · ${it.Nome} em ${f.lote}: ${N.fmt(cont, 3)} ${un} (${Math.abs(dif) > EPS ? (dif > 0 ? '+' : '') + N.fmt(dif, 3) : 'certo'})`);
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'LOG-04', Lote_ID: f.lote, Quantidade_Executada: cont, Unidade_ID: un,
+      Observacao: [`Contado ${N.fmt(cont, 3)} ${un}; no sistema ${N.fmt(sist, 3)} ${un}`, f.obs].filter(Boolean).join('. ') });
+    if (Math.abs(dif) > EPS) {
+      const bg = !rast ? '' : novo ? batch(r, ev, { Item_ID: it.Item_ID, Lote_Origem_ID: '', Estimado: f.estimado ? 'S' : 'N' }).Batch_GUID : f.batch;
+      mov(r, ev, 'CORRECAO', it.Item_ID, f.lote, dif, { Batch_GUID: bg });
+    }
+    if (r.tabelas.Batch.length) r.codigo = r.tabelas.Batch[0].Batch_Codigo;
+    return guardar(r);
+  };
+
+  // ---------------------------------------------------------------- envio e recibo (P83, D195)
+  // Cada registo passa por: por enviar (enviado = false) → ficheiro criado (enviado = data e hora; pacote = nome do ficheiro)
+  // → confirmado na BD (confirmado = data das listas que o trazem). Com o ficheiro criado, o registo já não se edita nem se apaga
+  // no aparelho (se o ficheiro chegar ao escritório, entrava na mesma); um ficheiro perdido volta a criar-se com os MESMOS
+  // identificadores, e o importador não grava duas vezes o que já tem.
+  // O recibo são as listas do escritório: depois de gravar, o importador volta a ler a BD e gera o mml_dados.json com os eventos
+  // que lá estão (eventos_recentes: data ou importação nos últimos 120 dias). A confirmação fica guardada no registo.
+  function naBD(r) { const evs = (r.tabelas && r.tabelas.Evento) || []; return evs.length > 0 && evs.every(e => I.recentes.has(e.Evento_GUID)); }
+  N.confirmarRecibos = function () {
+    const quando = String((S.dados && S.dados.gerado_em) || N.agora());
+    let n = 0;
+    (S.registos || []).forEach(r => {
+      if (r.confirmado || !naBD(r)) return;
+      if (!r.enviado) r.enviado = quando;   // já está na BD mas o aparelho dizia «por enviar» (versão antiga: «Não» depois de guardar o ficheiro)
+      r.confirmado = quando; n++;
+    });
+    return n;
+  };
+  N.porEnviar = () => S.registos.filter(r => !r.enviado);
+  N.exportar = function (regs) {   // sem argumento: os registos por enviar; com uma lista: esses (voltar a criar um ficheiro perdido)
+    regs = regs || N.porEnviar();
+    exigir(regs.length, 'Não há registos por enviar.');
+    return { formato: 'mml-registos/1', esquema: S.dados.esquema, app: N.VERSAO_APP, dados_de: S.dados.gerado_em, dispositivo: tablet(), aparelho: S.aparelho || '', utilizador: S.cfg.n_mec || '', exportado_em: N.agora(),
+      n_registos: regs.length,
+      registos: regs.map(r => ({ id: r.id, tipo: r.tipo, criado_em: r.criado_em, resumo: r.resumo, esquema: r.esquema || '', app: r.app || '', tabelas: r.tabelas, atualizar: r.atualizar })) };
+  };
+  // P74 e melhoria 9 (D180): rejeitados = os que o escritório pôs na lista «rejeitados» (Entrada\Rejeitados)
+  N.rejeitadosDe = function () {   // id do registo -> ficheiro rejeitado (com o motivo)
+    const m = {};
+    (S.dados.rejeitados || []).filter(x => !x.dispositivo || !S.cfg || x.dispositivo === S.cfg.tablet).forEach(x => (x.registos || []).forEach(id => { m[id] = x; }));
+    return m;
+  };
+  // D199: o escritório refaz as listas sozinho (de 10 em 10 minutos quando chega alguma coisa, de hora a hora sem novidades). Um ficheiro
+  // pode levar algum tempo até à pasta Enviar (sem rede, OneDrive a sincronizar): só é «sem recibo» quando as listas são mais de
+  // MARGEM_RECIBO_H horas mais recentes do que o ficheiro e ainda não o têm. Listas com mais de LISTAS_ANTIGAS_H horas: aviso.
+  N.MARGEM_RECIBO_H = 1;
+  N.LISTAS_ANTIGAS_H = 3;
+  const somarHoras = (s, hrs) => { const d = new Date(String(s).slice(0, 19)); if (isNaN(d)) return String(s); d.setTime(d.getTime() + hrs * 3600e3);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}T${pad(d.getHours(), 2)}:${pad(d.getMinutes(), 2)}:${pad(d.getSeconds(), 2)}`; };
+  N.idadeListasHoras = function (agora) {   // horas desde que o escritório gerou as listas deste aparelho (null sem listas)
+    const g = new Date(String((S.dados && S.dados.gerado_em) || '').slice(0, 19)), a = agora ? new Date(agora) : new Date();
+    return isNaN(g) ? null : Math.max(0, (a - g) / 3600e3);
+  };
+  // registos com o ficheiro criado que a BD ainda não confirmou: rejeitados, à espera e, dentro destes, «sem recibo»
+  // (as listas deste aparelho são mais recentes do que o ficheiro e ainda não os têm: o ficheiro pode não ter chegado à pasta Enviar)
+  N.enviadosForaDaBD = function () {
+    const rej = N.rejeitadosDe(), ger = String(S.dados.gerado_em || '');
+    const fora = S.registos.filter(r => r.enviado && !r.confirmado && !naBD(r));
+    const rejeitados = fora.filter(r => rej[r.id]), espera = fora.filter(r => !rej[r.id]);
+    return { rejeitados, espera, semRecibo: espera.filter(r => ger > somarHoras(r.enviado, N.MARGEM_RECIBO_H)), ficheiros: [...new Set(rejeitados.map(r => rej[r.id]))] };
+  };
+  // os registos à espera, por ficheiro (pacote): [{ pacote, registos, semRecibo }], o mais antigo primeiro
+  N.pacotesPorConfirmar = function () {
+    const f = N.enviadosForaDaBD(), sem = new Set(f.semRecibo), m = new Map();
+    f.espera.forEach(r => { const k = r.pacote || ''; if (!m.has(k)) m.set(k, []); m.get(k).push(r); });
+    return [...m].map(([pacote, rs]) => ({ pacote, registos: rs, enviado: rs.map(r => String(r.enviado)).sort()[0], semRecibo: rs.some(r => sem.has(r)) }))
+      .sort((a, b) => a.enviado.localeCompare(b.enviado));
+  };
+  // P84: a app só passa para uma versão nova com tudo enviado e confirmado na BD (D181)
+  N.podeAtualizar = function () {
+    const f = N.enviadosForaDaBD(), porEnviar = N.porEnviar().length;
+    return { ok: !porEnviar && !f.espera.length && !f.rejeitados.length, porEnviar, porConfirmar: f.espera.length, rejeitados: f.rejeitados.length };
+  };
+  // «Corrigir» um ficheiro rejeitado: os registos dele que a BD não tem voltam a «por enviar» (editam-se ou apagam-se e enviam-se de novo)
+  N.reabrir = function (ficheiro) {
+    const rej = N.rejeitadosDe(), rs = S.registos.filter(r => r.enviado && rej[r.id] && rej[r.id].ficheiro === ficheiro && !naBD(r));
+    exigir(rs.length, 'Não há registos deste ficheiro para corrigir neste aparelho.');
+    rs.forEach(r => { r.enviado = false; delete r.pacote; });
+    return rs.length;
+  };
+  N.nomeExportacao = () => `MML_registos_${tablet()}_${N.agora().replace(/[-:]/g, '').replace('T', '_')}.json`;
+  N.marcarEnviados = (ids, pacote) => { const s = new Set(ids), quando = N.agora(); S.registos.forEach(r => { if (s.has(r.id)) { r.enviado = quando; r.pacote = pacote || ''; } }); };
+  // registos deste aparelho que usam os lotes de produção ou os documentos criados por outro (D169: a recusa diz qual)
+  const NOME_TIPO = { colheita: 'Colheita', processamento: 'Processamento', embalagem: 'Embalagem', guia: 'Guia de transporte', rececao: 'Receção de guia', abastecimento: 'Abastecimento',
+    combustivel: 'Entrada de combustível', conferencia: 'Conferência de combustível', atividade: 'Atividade', garfos: 'Garfos recebidos', enxertia: 'Enxertia',
+    inventario_mudas: 'Inventário de mudas', contagem: 'Contagem de stock' };
+  N.nomeTipoRegisto = t => NOME_TIPO[t] || t;
+  N.codigoRegisto = r => r.codigo || (r.codigos || [])[0] || ((r.tabelas.Evento[0] || {}).Evento_Codigo) || '';
+  N.descreverRegisto = r => `${N.nomeTipoRegisto(r.tipo)} ${N.codigoRegisto(r)} de ${((r.tabelas.Evento[0] || {}).Data || r.criado_em.slice(0, 10))}, gravado a ${r.criado_em.replace('T', ' às ').slice(0, 19)}`;
+  N.dependentes = function (id) {
+    const o = S.registos.find(r => r.id === id);
+    if (!o) return [];
+    const bs = new Set(o.tabelas.Batch.map(b => b.Batch_GUID)), ds = new Set(o.tabelas.Documento.map(d => d.Documento_GUID));
+    return S.registos.filter(r => r !== o && (r.tabelas.Movimento.some(m => m.Batch_GUID && bs.has(m.Batch_GUID)) || r.atualizar.Documento.some(u => ds.has(u.Documento_GUID))));
+  };
+  function semDependentes(id, accao) {
+    const dep = N.dependentes(id);
+    exigir(!dep.length, `Não se pode ${accao} este registo: ${dep.length > 1 ? 'estes registos usam-no' : 'este registo usa-o'}: ${dep.map(N.descreverRegisto).join('; ')}. ${accao === 'apagar' ? 'Apagar' : 'Apagar ou editar'} primeiro ${dep.length > 1 ? 'esses' : 'esse'}.`);
+  }
+  N.apagar = function (id) {
+    const i = S.registos.findIndex(r => r.id === id);
+    exigir(i >= 0 && !S.registos[i].enviado, 'Só se apagam registos ainda não enviados.');
+    semDependentes(id, 'apagar');
+    S.registos.splice(i, 1);
+  };
+  // Editar (D169): só registos por enviar e sem dependentes. O antigo sai da lista enquanto se edita (o stock que usava volta a estar livre);
+  // se a edição for abandonada, N.repor volta a pô-lo no mesmo sítio. Os enviados só se corrigem no escritório.
+  N.retirar = function (id) {
+    const i = S.registos.findIndex(r => r.id === id);
+    exigir(i >= 0 && !S.registos[i].enviado, 'Só se editam registos ainda não enviados. Os enviados corrigem-se no escritório.');
+    exigir(S.registos[i].ui, 'Este registo foi feito com uma versão antiga da app e não se pode editar: apagar e registar de novo.');
+    // os campos repõem-se pela ordem do ecrã: com outra versão da app o ecrã pode ter mudado (P74)
+    exigir(S.registos[i].app === N.VERSAO_APP, `Este registo foi feito com a app ${S.registos[i].app || 'antiga'} e os ecrãs mudaram (agora ${N.VERSAO_APP}): não se pode editar. Apagar e registar de novo.`);
+    semDependentes(id, 'editar');
+    return { registo: S.registos.splice(i, 1)[0], posicao: i };
+  };
+  N.repor = function (ret) { if (ret && !S.registos.includes(ret.registo)) S.registos.splice(Math.min(ret.posicao, S.registos.length), 0, ret.registo); };
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = N; else root.MML = N;
+})(typeof window !== 'undefined' ? window : globalThis);

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#173C30">
+<title>Mamaland · Registo</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icone.svg">
+<style>
+:root { --g:#173C30; --g2:#3A7267; --o:#D78733; --c:#E6CAB4; --bg:#F7F2EC; --ink:#22302B; --mut:#6B7A74; --err:#B3261E; --ok:#2E7D32; }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+html, body { margin:0; background:var(--bg); color:var(--ink); font-family:'Segoe UI', Roboto, Arial, sans-serif; font-size:17px; }
+header { background:var(--g); color:#fff; padding:10px 14px; display:flex; align-items:center; gap:10px; position:sticky; top:0; z-index:5; }
+header b { font-size:18px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+header button { background:transparent; border:1px solid rgba(255,255,255,.5); color:#fff; border-radius:8px; padding:8px 12px; font-size:15px; }
+header .rede { font-size:12px; opacity:.85; text-align:right; line-height:1.25; }
+main { max-width:760px; margin:0 auto; padding:14px 14px 90px; }
+#faixa { max-width:732px; margin:10px auto 0; padding:10px 14px; background:#e8f1ee; border-left:5px solid var(--g2); border-radius:8px; font-size:15px; }   /* P84: versão nova da app */
+#faixa .btn { margin-top:8px; }
+h1 { font-size:21px; margin:6px 0 12px; color:var(--g); }
+h2 { font-size:15px; text-transform:uppercase; letter-spacing:.6px; color:var(--g2); margin:20px 0 8px; border-bottom:2px solid var(--c); padding-bottom:4px; }
+/* D186: quadrados do lote */
+.grelha-lote { width:100%; max-height:60vh; background:#eef2ea; border-radius:8px; margin:8px 0; touch-action:manipulation; }
+.grelha-lote .quad { fill:#ffffff; stroke:#8a8a8a; stroke-width:1; vector-effect:non-scaling-stroke; cursor:pointer; }
+.grelha-lote .quad.feito { fill:#bdbdbd; } .grelha-lote .quad.hoje { fill:#4caf50; } .grelha-lote .quad.inicio { fill:#ff9800; }
+.grelha-lote .contorno { fill:none; stroke:#1b1b1b; stroke-width:2.5; vector-effect:non-scaling-stroke; pointer-events:none; }
+label.marca { display:block; margin-top:8px; }
+.grelha { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:12px; }
+.tile { background:#fff; border:0; border-radius:14px; padding:16px 12px; min-height:104px; text-align:left; font-size:17px; font-weight:600; color:var(--g);
+  box-shadow:0 1px 3px rgba(0,0,0,.12); display:flex; flex-direction:column; justify-content:space-between; cursor:pointer; }
+.tile small { font-weight:400; color:var(--mut); font-size:13px; }
+.tile .ic { font-size:26px; }
+.tile.dest { background:var(--g); color:#fff; } .tile.dest small { color:#cfe0da; }
+.tile.aviso { background:var(--o); color:#fff; } .tile.aviso small { color:#fff; }
+label { display:block; margin:12px 0 4px; font-size:14px; font-weight:600; color:var(--g); }
+label small { font-weight:400; color:var(--mut); }
+input, select, textarea { width:100%; font:inherit; padding:12px; border:1.5px solid #b9c2be; border-radius:10px; background:#fff; color:var(--ink); min-height:48px; }
+input:focus, select:focus, textarea:focus { outline:2px solid var(--o); border-color:var(--o); }
+input[readonly] { background:#eceeed; color:#5f6b66; border-style:dashed; }   /* campo que a app preenche e não se muda (n.º da guia, área dos quadrados) */
+textarea { min-height:70px; }
+.dois { display:grid; grid-template-columns:1fr 1fr; gap:10px; } .tres { display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; }
+.btn { display:block; width:100%; margin-top:18px; padding:15px; border:0; border-radius:12px; background:var(--g); color:#fff; font:inherit; font-weight:700; font-size:18px; cursor:pointer; }
+.btn.sec { background:#fff; color:var(--g); border:2px solid var(--g); } .btn.peq { width:auto; display:inline-block; padding:9px 14px; font-size:15px; margin:8px 8px 0 0; }
+.btn.perigo { background:#fff; color:var(--err); border:2px solid var(--err); }
+.cartao { background:#fff; border-radius:12px; padding:12px 14px; margin:10px 0; box-shadow:0 1px 2px rgba(0,0,0,.1); }
+.cartao .t { font-weight:600; } .cartao .s { color:var(--mut); font-size:14px; margin-top:2px; }
+.cartao.aviso-forte { background:var(--err); color:#fff; } .cartao.aviso-forte .s { color:#fff; }
+.linha { display:grid; grid-template-columns:1fr 110px; gap:8px; align-items:center; padding:8px 0; border-bottom:1px solid #eee; font-size:15px; }
+.linha:last-child { border-bottom:0; }
+.info { background:#fff7ec; border-left:5px solid var(--o); padding:10px 12px; border-radius:8px; margin:10px 0; font-size:15px; }
+.codigo { font-family:Consolas, monospace; font-size:24px; font-weight:700; color:var(--g); background:#fff; border:3px dashed var(--o); border-radius:12px; padding:14px;
+  text-align:center; margin:12px 0; word-break:break-all; }
+#aviso { position:fixed; left:12px; right:12px; bottom:14px; padding:14px 16px; border-radius:12px; color:#fff; font-weight:600; display:none; z-index:20; box-shadow:0 4px 14px rgba(0,0,0,.3); }
+#aviso.erro { background:var(--err); display:block; } #aviso.ok { background:var(--ok); display:block; }
+.tabs { display:flex; gap:6px; margin:8px 0 4px; } .tabs button { flex:1; padding:11px 6px; border-radius:10px; border:2px solid var(--g); background:#fff; color:var(--g); font:inherit; font-weight:600; font-size:15px; }
+.tabs button.on { background:var(--g); color:#fff; }
+.etq { display:inline-block; font-size:12px; padding:2px 8px; border-radius:20px; background:var(--c); color:var(--g); font-weight:700; margin-left:6px; }
+.etq.env { background:#dcedc8; color:#33691e; }
+.mut { color:var(--mut); font-size:14px; }
+@media (max-width:420px) { .tres { grid-template-columns:1fr 1fr; } }
+input.pesq { min-height:40px; padding:8px 12px; margin:0 0 6px; font-size:15px; border-style:dashed; background:#fbf9f6; }
+.folha { background:#fff; padding:16px; border-radius:8px; font-size:14px; }
+.folha h1 { margin-top:0; } .folha table { width:100%; border-collapse:collapse; margin:10px 0; }
+.folha th, .folha td { border:1px solid #999; padding:6px 8px; text-align:left; vertical-align:top; } .folha .cab th { width:30%; background:#f3efe9; }
+.folha .linhas th { background:#f3efe9; } .folha .assin { display:grid; grid-template-columns:1fr 1fr 1fr; gap:16px; margin-top:40px; font-size:13px; }
+.folha .traco { border-bottom:1px solid #333; height:36px; margin-bottom:4px; }
+@media print { header, #aviso, .nao-imprimir, #ecra > .info { display:none !important; } main { padding:0; max-width:none; } body { background:#fff; } .folha { padding:0; } }
+</style>
+</head>
+<body>
+<header><button id="voltar" hidden>‹ Início</button><b id="titulo">Mamaland · Registo</b><div class="rede" id="estado"></div></header>
+<div id="faixa" hidden></div>
+<main id="ecra"></main>
+<div id="aviso"></div>
+<script src="nucleo.js"></script>
+<script src="ecras.js"></script>
+</body>
+</html>
