@@ -89,7 +89,7 @@
     const w = await fh.createWritable(); await w.write(texto); await w.close();
   }
   function escolherFicheiroListas(depois) {   // telemóvel e tablet: o ficheiro mml_dados.json da pasta Listas (app do OneDrive)
-    const f = h('input', { type: 'file', accept: '.json,application/json' });
+    const f = h('input', { type: 'file' });   // sem filtro: no Android o OneDrive pode não dizer que é .json (o ficheiro confere-se ao ler)
     f.onchange = async () => {
       try { const d = JSON.parse(await f.files[0].text()); await carregarListas(d); aviso(`Listas de ${dataHora(d.gerado_em)} carregadas.`, 'ok'); (depois || inicio)(); }
       catch (e) { aviso(e.utilizador ? e.message : 'Não consegui ler o ficheiro: ' + e.message); }
