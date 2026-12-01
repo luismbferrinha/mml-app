@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-01b';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-01c';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;

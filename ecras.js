@@ -49,7 +49,7 @@
   // Nos PCs (Chrome/Edge) a app liga-se UMA vez à pasta MML_Sincronizacao do OneDrive: envia para «Enviar» e lê as listas de «Listas»
   // sozinha. O browser guarda a ligação; se voltar a pedir licença (sessão nova), basta um toque em «Retomar a ligação à pasta».
   // Sem esta função (telemóvel, tablet): «Enviar» pela partilha para a pasta Enviar e «Atualizar listas» com o ficheiro da pasta Listas.
-  const PASTA = { h: null, ok: false, pode: typeof window.showDirectoryPicker === 'function' };
+  const PASTA = { h: null, ok: false, pode: typeof window.showDirectoryPicker === 'function' && !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) };   // no telemóvel o OneDrive não se liga a pastas (prova de 2026-12-01)
   async function pastaPermissao(pedir) {
     if (!PASTA.h) return false;
     try {
@@ -141,9 +141,22 @@
     if (I.esp[v]) partes.push(I.esp[v].Nome_Cientifico, I.esp[v].NCBI_TaxID);
     return semAcentos(partes.filter(x => x != null && x !== '').join(' '));
   }
+  // o texto da caixa diz o que se pesquisa nesta lista (pedido do Luís, 2026-12-01): pessoas, máquinas, locais, produtos…
+  function textoCaixa(s) {
+    const conta = {}; let comEspecie = false;
+    Array.from(s.options).forEach(o => { const v = o.value || ''; if (!v) return;
+      const it = I.item[v] || I.item[v.split('|')[2] || ''];
+      const k = I.colab[v] ? 'pessoa' : I.equip[v] ? 'maquina' : I.lote[v] ? 'local' : it ? 'produto' : I.esp[v] ? 'especie' : I.ativ[v] ? 'atividade' : I.arvore[v] ? 'arvore' : 'outro';
+      if (it && it.Especie_ID) comEspecie = true;
+      conta[k] = (conta[k] || 0) + 1; });
+    const k = Object.keys(conta).sort((a, b) => conta[b] - conta[a])[0];
+    return '🔍 ' + ({ pessoa: 'nome ou n.º mecanográfico', maquina: 'código ou nome da máquina', local: 'código ou nome do local (ou fazenda)',
+      produto: comEspecie ? 'produto, código, espécie ou TaxID' : 'nome ou código do produto', especie: 'nome da espécie ou TaxID',
+      atividade: 'código ou nome da atividade', arvore: 'código da árvore' }[k] || 'pesquisar') + '…';
+  }
   function ligarPesquisa(s) {
     s.dataset.pesq = '1';
-    const caixa = h('input', { type: 'search', class: 'pesq', placeholder: '🔍 pesquisar (nome, código, espécie, TaxID)…', autocomplete: 'off' });
+    const caixa = h('input', { type: 'search', class: 'pesq', placeholder: textoCaixa(s), autocomplete: 'off' });
     let snap = [];
     const fotografar = () => { snap = Array.from(s.options).map(o => ({ o, g: o.parentElement && o.parentElement.tagName === 'OPTGROUP' ? o.parentElement.label : null, t: textoPesquisa(o) })); };
     caixa.oninput = () => {
@@ -200,9 +213,9 @@
     $('#titulo').textContent = titulo || 'Mamaland · Registo';
     $('#voltar').hidden = !titulo;
     const m = $('#ecra'); m.replaceChildren(...conteudo.flat(Infinity).filter(Boolean));   // listas dentro de listas (ex.: «Enviados», melhoria 17) window.scrollTo(0, 0);
-    const n = S.dados ? N.porEnviar().length : 0, nc = S.dados ? N.enviadosForaDaBD().espera.length : 0;
+    const n = S.dados ? N.porEnviar().length : 0, fb = S.dados ? N.enviadosForaDaBD() : { espera: [], rejeitados: [] }, nc = fb.espera.length, nr = fb.rejeitados.length;
     mostrarFaixa();
-    $('#estado').innerHTML = S.cfg ? `${S.cfg.tablet} · ${N.nomePessoa(S.cfg.n_mec).split(' ')[0] || ''}<br>${n ? n + ' por enviar' : nc ? nc + ' por confirmar' : 'tudo confirmado'}${S.dados && S.dados.gerado_em ? (listasAntigas() ? `<br><b>⚠ listas de há ${idadeTexto(N.idadeListasHoras())}</b>` : '<br>listas de ' + String(S.dados.gerado_em).slice(8, 10) + '/' + String(S.dados.gerado_em).slice(5, 7) + ' ' + String(S.dados.gerado_em).slice(11, 16)) : ''}` : '';
+    $('#estado').innerHTML = S.cfg ? `${S.cfg.tablet} · ${N.nomePessoa(S.cfg.n_mec).split(' ')[0] || ''}<br>${nr ? '<b>⚠ ' + nr + ' rejeitado(s)</b>' : n ? n + ' por enviar' : nc ? nc + ' por confirmar' : 'tudo confirmado'}${S.dados && S.dados.gerado_em ? (listasAntigas() ? `<br><b>⚠ listas de há ${idadeTexto(N.idadeListasHoras())}</b>` : '<br>listas de ' + String(S.dados.gerado_em).slice(8, 10) + '/' + String(S.dados.gerado_em).slice(5, 7) + ' ' + String(S.dados.gerado_em).slice(11, 16)) : ''}` : '';
     emInicio = false;
   }
   async function registar(fn, repetir) {
@@ -277,7 +290,7 @@
       h('div', { class: 'grelha' },
         tile('📝', 'Outra atividade', 'campo, viveiro, oficina…', atividade),
         tile('📊', 'Stock', 'o que há e onde', stock),
-        tile('📤', 'Os meus registos', nEnv ? `${nEnv} por enviar` : nConf ? `${nConf} à espera de confirmação` : 'tudo confirmado na BD', registos, nEnv || fora.semRecibo.length ? 'aviso' : ''),
+        tile('📤', 'Os meus registos', fora.rejeitados.length ? `${fora.rejeitados.length} rejeitado(s): Corrigir` : nEnv ? `${nEnv} por enviar` : nConf ? `${nConf} à espera de confirmação` : 'tudo confirmado na BD', registos, nEnv || fora.semRecibo.length || fora.rejeitados.length ? 'aviso' : ''),
         tile('🔄', 'Atualizar listas', PASTA.ok ? 'da pasta (também sozinho)' : 'ficheiro da pasta Listas', atualizarListas, listasAntigas() ? 'aviso' : ''),
         tile('🔧', 'Configuração', `dados de ${String(S.dados.gerado_em).slice(0, 10)}`, configuracao)));
     emInicio = true;
@@ -990,7 +1003,7 @@
     const guiaBtn = r => r.tipo === 'guia' ? h('button', { class: 'btn sec peq', type: 'button', onclick: () => imprimirGuia(r) }, 'Imprimir guia') : null;
     const cartao = (r, etq, cls) => h('div', { class: 'cartao' }, h('div', { class: 't' }, r.resumo, h('span', { class: 'etq' + (cls ? ' ' + cls : '') }, etq)), h('div', { class: 's' }, r.criado_em.replace('T', ' ')), guiaBtn(r));
     ecra('Os meus registos', avisoEnviados(),
-      porEnv.length ? [h('div', { class: 'info' }, `${porEnv.length} registos por enviar. Tocar em «Enviar»: a app cria o ficheiro, que se põe na pasta Entrada da MML_DB (OneDrive).`), btn(`Enviar ${porEnv.length} registos`, () => enviar())]
+      porEnv.length ? [h('div', { class: 'info' }, `${porEnv.length} registos por enviar. Tocar em «Enviar»: a app cria o ficheiro, que vai para a pasta Enviar (MML_Sincronizacao, no OneDrive).`), btn(`Enviar ${porEnv.length} registos`, () => enviar())]
         : h('div', { class: 'info' }, 'Não há registos por enviar.'),
       h('h2', {}, '1. Por enviar'), porEnv.slice().reverse().map(r => h('div', { class: 'cartao' }, h('div', { class: 't' }, r.resumo), h('div', { class: 's' }, r.criado_em.replace('T', ' ')),
         h('button', { class: 'btn sec peq', type: 'button', onclick: () => editar(r) }, 'Editar'), guiaBtn(r),
