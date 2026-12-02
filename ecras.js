@@ -181,7 +181,7 @@
   // Para editar reabre-se o mesmo ecrã com o mesmo argumento e repõem-se os valores pela mesma ordem (cada lista refaz as seguintes, como à mão).
   let atual = null, edicao = null, navegacoes = 0;
   function marcar(chave, arg) { atual = { chave, arg: arg == null ? null : arg, mais: {} }; }
-  const camposEcra = () => Array.from(document.querySelectorAll('#ecra input:not(.pesq), #ecra select, #ecra textarea:not(.pesq)'));
+  const camposEcra = () => Array.from(document.querySelectorAll('#ecra input:not(.pesq):not([type=file]), #ecra select, #ecra textarea:not(.pesq)'));   // D203: as fotografias repõem-se à parte
   const botoesMais = () => Array.from(document.querySelectorAll('#ecra button')).filter(b => /^\+/.test(b.textContent.trim()));
   document.addEventListener('click', ev => {
     const b = ev.target.closest && ev.target.closest('#ecra button');
@@ -207,8 +207,55 @@
   }
   let emInicio = false;
   const listasAntigas = () => { const i = S.dados ? N.idadeListasHoras() : null; return i != null && i > N.LISTAS_ANTIGAS_H; };
+  // D203 (P91): fotografias do problema. Cada fotografia reduz-se no aparelho (lado maior FOTO_LADO px, JPEG) antes de se guardar.
+  const FOTO_LADO = 1280, FOTO_QUALIDADE = 0.72;
+  const GUIA_FOTOS = 'Fotografar o problema, nunca pessoas. Máquina: 1) inteira, com a matrícula ou a placa; 2) o defeito de perto; 3) o contador. '
+    + 'Edifício, cano, porta ou lâmpada: 1) o sítio, de longe; 2) o problema, de perto.';
+  let fotosWidget = null;   // o bloco de fotografias do ecrã aberto (para repor as fotografias ao editar)
+  async function reduzirFoto(ficheiro) {
+    const url = URL.createObjectURL(ficheiro);
+    try {
+      const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Não consegui abrir esta fotografia (é uma imagem?).')); i.src = url; });
+      const k = Math.min(1, FOTO_LADO / Math.max(img.naturalWidth, img.naturalHeight)), cv = document.createElement('canvas');
+      cv.width = Math.max(1, Math.round(img.naturalWidth * k)); cv.height = Math.max(1, Math.round(img.naturalHeight * k));
+      const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(img, 0, 0, cv.width, cv.height);
+      return cv.toDataURL('image/jpeg', FOTO_QUALIDADE);
+    } finally { URL.revokeObjectURL(url); }
+  }
+  function blocoFotos() {
+    const fotos = [], gal = h('div', {}), cont = h('div', { class: 'mut', style: 'font-size:14px' });
+    const entrada = camara => {
+      const i = h('input', { type: 'file', accept: 'image/*', style: 'display:none' });
+      if (camara) i.setAttribute('capture', 'environment'); else i.multiple = true;
+      i.onchange = async () => {
+        const fs = Array.from(i.files || []); i.value = '';
+        for (const f of fs) {
+          if (fotos.length >= N.MAX_FOTOS) { aviso(`No máximo ${N.MAX_FOTOS} fotografias por registo.`); break; }
+          try { fotos.push(await reduzirFoto(f)); } catch (e) { aviso(e.message); }
+        }
+        pintar();
+      };
+      return i;
+    };
+    const inCam = entrada(true), inGal = entrada(false);
+    const bCam = h('button', { class: 'btn sec peq', type: 'button', onclick: () => inCam.click() }, '📷 Tirar fotografia');
+    const bGal = h('button', { class: 'btn sec peq', type: 'button', onclick: () => inGal.click() }, '🖼 Escolher do aparelho');
+    function pintar() {
+      gal.replaceChildren(...fotos.map((d, i) => h('span', { class: 'foto', style: 'display:inline-block;position:relative;margin:6px 6px 0 0' },
+        h('img', { src: d, alt: `fotografia ${i + 1}`, style: 'height:90px;border-radius:6px;border:1px solid #ccc;display:block' }),
+        h('button', { type: 'button', title: 'tirar esta fotografia', style: 'position:absolute;top:2px;right:2px;border:0;border-radius:12px;background:#fff;color:var(--err);font-size:16px;cursor:pointer',
+          onclick: () => { fotos.splice(i, 1); pintar(); } }, '✕'))));
+      cont.textContent = `${fotos.length} de ${N.MAX_FOTOS} fotografias`;
+      bCam.disabled = bGal.disabled = fotos.length >= N.MAX_FOTOS;
+    }
+    pintar();
+    fotosWidget = { fotos, repor: lista => { fotos.splice(0, fotos.length, ...(lista || []).filter(x => x.dados).map(x => 'data:image/jpeg;base64,' + x.dados)); pintar(); } };
+    return { fotos, elementos: [h('div', { style: 'margin-top:10px;font-weight:bold' }, 'Fotografias (opcional, até ' + N.MAX_FOTOS + ')'), h('div', { class: 'info' }, GUIA_FOTOS),
+      h('div', {}, bCam, ' ', bGal), inCam, inGal, gal, cont] };
+  }
   function ecra(titulo, ...conteudo) {
     navegacoes++;
+    fotosWidget = null;
     if (edicao && navegacoes > edicao.nav) { N.repor(edicao.ret); edicao = null; aviso('Edição cancelada: o registo ficou como estava.', 'ok'); }
     $('#titulo').textContent = titulo || 'Mamaland · Registo';
     $('#voltar').hidden = !titulo;
@@ -969,6 +1016,7 @@
       const nt = N.num(c.nt.value);
       if (pes.length && (nt == null || nt < pes.length)) { c.nt.value = pes.length; aviso(`O n.º de trabalhadores não pode ser menor do que as ${pes.length} pessoas escolhidas.`); }
     };
+    const fts = at.Sec_Ocorrencia ? blocoFotos() : null;   // D203: fotografias do problema
     corpo.replaceChildren(h('div', { class: 'info' }, at.Descricao || at.Nome), AJUDA[at.Atividade_ID] ? h('div', { class: 'info' }, AJUDA[at.Atividade_ID]) : '',
       h('div', { class: 'dois' }, campo('Data', c.data), campo('Equipa', c.eq)), campo('Onde', c.lote),
       // D202: reportar um problema (MNT-04) não é um trabalho: sem quantidade, pessoas nem horas
@@ -982,8 +1030,11 @@
       ...sec(at.Sec_Estado_Arvore, 'Estado das árvores', dA, maisArv, '+ árvore'),
       ...(at.Sec_Ocorrencia ? [h('h2', {}, at.Sec_Ocorrencia === 'O' ? 'Problema ou avaria (obrigatório)' : 'Problema ou avaria (se houve)'), c.octipo,
         c.oceq ? h('div', { style: 'margin-top:8px' }, campo('Máquina ou equipamento', c.oceq, 'se for o caso')) : '',
-        h('div', { style: 'margin-top:8px' }, campo(at.Atividade_ID === 'MNT-04' ? 'O que se passa e onde exatamente' : 'Descrição', c.oc))] : []), campo('Observações', c.obs),
-      btn('Guardar registo', () => registarComAlerta(() => N.alertaPessoas(c.nt.value, pes.length), c.obs, () => N.atividade({ atividade: at.Atividade_ID, data: c.data.value, lote: c.lote.value, equipa: c.eq.value, quantidade: c.q.value, n_trab: c.nt.value, hora_ini: c.hi.value, pessoas: pes.slice(),
+        h('div', { style: 'margin-top:8px' }, campo(at.Atividade_ID === 'MNT-04' ? 'O que se passa e onde exatamente' : 'Descrição', c.oc)), ...(fts ? fts.elementos : [])] : []), campo('Observações', c.obs),
+      btn('Guardar registo', () => registarComAlerta(() => [N.alertaPessoas(c.nt.value, pes.length),
+        at.Atividade_ID === 'MNT-04' && fts && !fts.fotos.length ? 'Sem fotografias: uma fotografia do problema ajuda quem o vai resolver. Pode guardar assim.' : ''].filter(Boolean).join(' '),
+      c.obs, () => N.atividade({ atividade: at.Atividade_ID, data: c.data.value, lote: c.lote.value, equipa: c.eq.value, quantidade: c.q.value, n_trab: c.nt.value, hora_ini: c.hi.value, pessoas: pes.slice(),
+        fotos: fts ? fts.fotos.slice() : [],
         quadrados: [...escolhidos], ciclo_novo: !!(chkCiclo && chkCiclo.checked),
         hora_fim: c.hf.value, obs: c.obs.value, movimentos: movs.map(r => ({ tipo: r.tipo.value, item: r.item.value, batch: r.batch.value, qtd: r.q.value, obs: ['PERDA', 'ABATE'].includes(r.tipo.value) ? r.obs.value : '' })),
         maquinas: maqs.map(r => ({ equipamento: r.e.value, operador: r.op.value, horas: r.hrs.value, contador: r.cont.value })), medicoes: meds.map(r => ({ parametro: r.p.value, valor: r.v.value, especie: r.e.value })),
@@ -1069,6 +1120,7 @@
       ABRIR[ui.chave](ui.arg);
       edicao = { ret, nav: navegacoes };
       restaurar(ui);
+      if (fotosWidget && (ret.registo.fotos || []).length) fotosWidget.repor(ret.registo.fotos);   // D203
       $('#titulo').textContent = 'Editar · ' + $('#titulo').textContent;
       $('#ecra').prepend(h('div', { class: 'info' }, `A editar: ${ret.registo.resumo}. Ao gravar, substitui o registo antigo. Para desistir, tocar em «Início».`));
     } catch (e) { N.repor(ret); edicao = null; aviso(e.message); registos(); }
@@ -1225,6 +1277,17 @@
         const ok3 = !txt.includes('N.º de trabalhadores') && txt.includes('Máquina ou equipamento') && txt.includes('Problema ou avaria (obrigatório)');
         res.push(`pessoas:${ok1 && ok2 && ok3 && ok4 ? 'ok' : 'ERRO ' + [ok1, ok2, ok3, ok4].join('/') + ` [${dbg}]`}`);
       } catch (e) { res.push('pessoas:ERRO ' + e.message); }
+      try {   // D203: uma imagem grande reduz-se para JPEG com o lado maior 1280 px; o «Reportar problema» mostra os botões e a miniatura
+        const cv = document.createElement('canvas'); cv.width = 3000; cv.height = 1500; cv.getContext('2d').fillRect(0, 0, 100, 100);
+        const blob = await new Promise(res => cv.toBlob(res, 'image/png'));
+        const d = await reduzirFoto(blob);
+        const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = d; });
+        atividade('MNT-04'); const txt = $('#ecra').textContent;
+        fotosWidget.repor([{ dados: d.split(',')[1] }]);
+        const ok = d.startsWith('data:image/jpeg;base64,/9j/') && img.naturalWidth === 1280 && img.naturalHeight === 640 && txt.includes('📷 Tirar fotografia')
+          && txt.includes('nunca pessoas') && document.querySelectorAll('#ecra .foto img').length === 1 && $('#ecra').textContent.includes('1 de 4 fotografias');
+        res.push(`fotos:${ok ? 'ok' : 'ERRO ' + [d.slice(0, 30), img.naturalWidth, img.naturalHeight].join('/')}`);
+      } catch (e) { res.push('fotos:ERRO ' + e.message); }
       try {   // melhoria 3 (D180): o n.º de ordem da colheita não se vê, mas editar mantém o mesmo código COL
         const lt = Object.values(I.lote).find(l => l.Lote_Tipo_ID === 'PLT').Lote_ID, esp = N.especiesComFruto().find(x => !(S.dados.tabelas.Variedade || []).some(v => v.Especie_ID === x.Especie_ID));
         colheita(); const ss = Array.from(document.querySelectorAll('#ecra select'));

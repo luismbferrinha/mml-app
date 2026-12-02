@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-02b';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-02c';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -214,7 +214,7 @@
   // ---------------------------------------------------------------- construção das linhas
   function novoRegisto(tipo, resumo) {
     return { id: N.uuid(), tipo, criado_em: N.agora(), resumo, enviado: false, esquema: S.dados.esquema, app: N.VERSAO_APP,
-      tabelas: { Evento: [], Movimento: [], Batch: [], Medicao: [], Evento_Equipamento: [], Ocorrencia: [], Equipamento_Estado: [], Arvore_Estado: [], Evento_Colaborador: [], Documento: [], Documento_Linha: [] },
+      tabelas: { Evento: [], Movimento: [], Batch: [], Medicao: [], Evento_Equipamento: [], Ocorrencia: [], Equipamento_Estado: [], Arvore_Estado: [], Evento_Colaborador: [], Evento_Foto: [], Documento: [], Documento_Linha: [] },
       atualizar: { Documento: [], Documento_Linha: [] } };
   }
   function evento(r, f) {
@@ -617,6 +617,11 @@
     pessoas.forEach(n => exigir(I.colab[n], `O n.º mecanográfico ${n} não está na lista de colaboradores.`));
     if (pessoas.length && N.num(f.n_trab) == null) f = Object.assign({}, f, { n_trab: pessoas.length });
     exigir(!pessoas.length || N.num(f.n_trab) >= pessoas.length, `O n.º de trabalhadores (${N.num(f.n_trab)}) não pode ser menor do que as pessoas escolhidas (${pessoas.length}).`);
+    // D203 (P91): fotografias do problema (opcionais, até N.MAX_FOTOS), JPEG em base64 já reduzidas pela app; só com a descrição do problema
+    const fotos = (f.fotos || []).map(x => String(x || '').replace(/^data:image\/jpeg;base64,/, '')).filter(Boolean);
+    exigir(!fotos.length || oc, 'As fotografias mostram o problema: escrever também a descrição do problema.');
+    exigir(fotos.length <= N.MAX_FOTOS, `No máximo ${N.MAX_FOTOS} fotografias por registo.`);
+    fotos.forEach((x, i) => exigir(x.startsWith('/9j/') && x.length <= N.MAX_FOTO_B64 && /^[A-Za-z0-9+/]+=*$/.test(x), `A fotografia ${i + 1} não é uma imagem JPEG preparada pela app: tirá-la outra vez.`));
     // D186: quadrados escolhidos no desenho do lote → a área sai deles (e fica guardada a lista, para o progresso)
     const quads = [...new Set((f.quadrados || []).filter(Boolean))];
     let quadTxt = '';
@@ -665,8 +670,17 @@
     estE.forEach(x => r.tabelas.Equipamento_Estado.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Equipamento_ID: x.equipamento, Atributo: 'Estado', Valor: x.valor }));
     estA.forEach(x => r.tabelas.Arvore_Estado.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Arvore_ID: x.arvore, Atributo: x.atributo, Valor: String(x.valor).trim() }));
     pessoas.forEach(n => r.tabelas.Evento_Colaborador.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, N_Mec: Number(n) || n }));
+    // D203: a linha Evento_Foto diz onde o importador grava a fotografia (pasta do mês do evento; nome = código do evento e ordem);
+    // os dados vão no próprio registo (r.fotos) e saem do aparelho quando a BD confirma o registo
+    fotos.forEach((x, i) => {
+      const fic = `Fotos/${f.data.slice(0, 4)}/${f.data.slice(5, 7)}/${ev.Evento_Codigo}_${i + 1}.jpg`;
+      r.tabelas.Evento_Foto.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Ordem: i + 1, Ficheiro: fic });
+      (r.fotos = r.fotos || []).push({ ficheiro: fic, dados: x });
+    });
     return guardar(r);
   };
+  N.MAX_FOTOS = 4;
+  N.MAX_FOTO_B64 = 2000000;   // ~1,5 MB por fotografia (a app reduz-as para ~200 kB)
   // D201: alerta que não impede: há trabalhadores sem nome
   N.alertaPessoas = function (nTrab, nPessoas) {
     const n = N.num(nTrab);
@@ -779,6 +793,7 @@
       if (r.confirmado || !naBD(r)) return;
       if (!r.enviado) r.enviado = quando;   // já está na BD mas o aparelho dizia «por enviar» (versão antiga: «Não» depois de guardar o ficheiro)
       r.confirmado = quando; n++;
+      (r.fotos || []).forEach(x => { delete x.dados; });   // D203: as fotografias já estão na BD: libertar o espaço no aparelho
     });
     return n;
   };
@@ -788,7 +803,7 @@
     exigir(regs.length, 'Não há registos por enviar.');
     return { formato: 'mml-registos/1', esquema: S.dados.esquema, app: N.VERSAO_APP, dados_de: S.dados.gerado_em, dispositivo: tablet(), aparelho: S.aparelho || '', utilizador: S.cfg.n_mec || '', exportado_em: N.agora(),
       n_registos: regs.length,
-      registos: regs.map(r => ({ id: r.id, tipo: r.tipo, criado_em: r.criado_em, resumo: r.resumo, esquema: r.esquema || '', app: r.app || '', tabelas: r.tabelas, atualizar: r.atualizar })) };
+      registos: regs.map(r => ({ id: r.id, tipo: r.tipo, criado_em: r.criado_em, resumo: r.resumo, esquema: r.esquema || '', app: r.app || '', tabelas: r.tabelas, atualizar: r.atualizar, fotos: (r.fotos || []).filter(x => x.dados) })) };
   };
   // P74 e melhoria 9 (D180): rejeitados = os que o escritório pôs na lista «rejeitados» (Entrada\Rejeitados)
   N.rejeitadosDe = function () {   // id do registo -> ficheiro rejeitado (com o motivo)
