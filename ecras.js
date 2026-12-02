@@ -959,7 +959,9 @@
       if (pes.includes(n)) aviso(`${N.nomePessoa(n) || n} já está na lista.`); else pes.push(n);
       escP.value = '';
       const cx = escP.previousElementSibling;
-      if (cx && cx.classList && cx.classList.contains('pesq')) { cx.value = ''; if (cx.oninput) cx.oninput(); }
+      // a pesquisa escolhe sozinha quando sobra um nome: a caixa limpa-se e perde o foco (no tablet fecha o teclado), para as letras que se
+      // continuam a escrever não começarem outra pesquisa e acrescentarem outra pessoa sem querer; para a pessoa seguinte toca-se outra vez na caixa
+      if (cx && cx.classList && cx.classList.contains('pesq')) { cx.value = ''; if (cx.oninput) cx.oninput(); cx.blur(); }
       pintarP();
     };
     guardaP.onchange = () => { pes.splice(0, pes.length, ...new Set(guardaP.value ? guardaP.value.split(',').filter(Boolean) : [])); pintarP(); };
@@ -1213,9 +1215,15 @@
         const ok1 = nt.value === '2' && document.querySelectorAll('#ecra .etiq').length === 2;
         nt.value = '1'; nt.onchange();
         const ok2 = nt.value === '2';
+        // escrever um n.º mecanográfico letra a letra (só enquanto a caixa tem o foco): entra uma pessoa e a caixa fica vazia e sem foco
+        ligarPesquisas();   // a caixa de pesquisa liga-se pelo MutationObserver, que só corre depois deste código síncrono
+        const cx = escP.previousElementSibling, n3 = String(Object.keys(I.colab)[2]); cx.focus();
+        for (const ch of n3) { if (document.activeElement !== cx) break; cx.value += ch; cx.oninput(); }
+        const ok4 = document.querySelectorAll('#ecra .etiq').length === 3 && nt.value === '3' && cx.value === '' && document.activeElement !== cx;
+        const dbg = `pesq=${cx.classList.contains('pesq')} etiq=${document.querySelectorAll('#ecra .etiq').length} nt=${nt.value} caixa=${cx.value.length} foco=${document.activeElement === cx}`;
         atividade('MNT-04'); const txt = $('#ecra').textContent;
         const ok3 = !txt.includes('N.º de trabalhadores') && txt.includes('Máquina ou equipamento') && txt.includes('Problema ou avaria (obrigatório)');
-        res.push(`pessoas:${ok1 && ok2 && ok3 ? 'ok' : 'ERRO ' + [ok1, ok2, ok3].join('/')}`);
+        res.push(`pessoas:${ok1 && ok2 && ok3 && ok4 ? 'ok' : 'ERRO ' + [ok1, ok2, ok3, ok4].join('/') + ` [${dbg}]`}`);
       } catch (e) { res.push('pessoas:ERRO ' + e.message); }
       try {   // melhoria 3 (D180): o n.º de ordem da colheita não se vê, mas editar mantém o mesmo código COL
         const lt = Object.values(I.lote).find(l => l.Lote_Tipo_ID === 'PLT').Lote_ID, esp = N.especiesComFruto().find(x => !(S.dados.tabelas.Variedade || []).some(v => v.Especie_ID === x.Especie_ID));
