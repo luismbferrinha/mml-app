@@ -288,6 +288,7 @@
         tile('⛽', 'Combustível', 'abastecer, encher, conferir', combustivel)),
       h('h2', {}, 'Outros'),
       h('div', { class: 'grelha' },
+        tile('⚠️', 'Reportar problema', 'avaria, lâmpada, cano, porta…', () => atividade('MNT-04')),   // D202: só reporta; a manutenção faz a triagem
         tile('📝', 'Outra atividade', 'campo, viveiro, oficina…', atividade),
         tile('📊', 'Stock', 'o que há e onde', stock),
         tile('📤', 'Os meus registos', fora.rejeitados.length ? `${fora.rejeitados.length} rejeitado(s): Corrigir` : nEnv ? `${nEnv} por enviar` : nConf ? `${nConf} à espera de confirmação` : 'tudo confirmado na BD', registos, nEnv || fora.semRecibo.length || fora.rejeitados.length ? 'aviso' : ''),
@@ -345,10 +346,14 @@
       cxVar.hidden = !vs.length;
       rotQ.textContent = it ? (it.Unidade_ID === 'kg' ? 'Peso colhido (kg)' : `Quantidade colhida (${it.Nome.toLowerCase()}, ${it.Unidade_ID})`) : 'Quantidade';
       cxPeso.hidden = !it || it.Unidade_ID === 'kg';
-      if (!c.ordem.dataset.fixo) c.ordem.value = c.lote.value ? N.proximaColheita(c.lote.value) : '';   // fixo só ao editar (mantém o n.º do registo antigo)
-      cod.textContent = c.lote.value && c.data.value ? N.codigoColheita(c.data.value, c.lote.value, N.num(c.ordem.value) || N.proximaColheita(c.lote.value)) : '—';
+      // D200: com n.º do tipo (cacau, banana) o código acaba no tipo; sem ele, no n.º de ordem (fixo só ao editar: mantém o n.º do registo antigo)
+      const tc = vs.length ? N.codigoTipo(c.vari.value) : '';
+      if (!c.ordem.dataset.fixo) c.ordem.value = c.lote.value && !tc ? N.proximaColheitaLivre(c.data.value, c.lote.value) : '';
+      const dia = String(c.data.value || '').replace(/-/g, '');
+      cod.textContent = !c.lote.value || !c.data.value ? '—' : tc ? `COL-${dia}-${c.lote.value}-${tc}`
+        : vs.length && !c.vari.value ? `COL-${dia}-${c.lote.value}-(escolher o tipo)` : N.codigoColheita(c.data.value, c.lote.value, N.num(c.ordem.value) || N.proximaColheitaLivre(c.data.value, c.lote.value));
     }
-    [c.esp, c.lote, c.data].forEach(x => { x.onchange = atualizar; });
+    [c.esp, c.lote, c.data, c.vari].forEach(x => { x.onchange = atualizar; });
     c.ordem.oninput = atualizar;
     ecra('Colheita',
       h('div', { class: 'dois' }, campo('Data', c.data), campo('Produto', c.esp)), campo('Lote (talhão)', c.lote, 'uma colheita = um só lote'), cxVar,
@@ -801,7 +806,8 @@
     if (!at) return corpo.replaceChildren();
     const tipos = String(at.Lote_Tipos_Permitidos || '').split(',').filter(Boolean);
     const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(tipos.length ? tipos : null), eq: sel(S.dados.tabelas.Equipa.map(e => [e.Equipa_ID, `${e.Equipa_ID} · ${e.Nome || ''}`]), null, '—'), q: inp('number'),
-      nt: inp('number', '', { step: '1' }), hi: inp('time'), hf: inp('time'), obs: h('textarea', {}), oc: h('textarea', {}), octipo: sel(S.dados.tabelas.Ocorrencia_Tipo.map(o => [o.Ocorrencia_Tipo_ID, o.Nome]), 'OUTRA') };
+      nt: inp('number', '', { step: '1' }), hi: inp('time'), hf: inp('time'), obs: h('textarea', {}), oc: h('textarea', {}), octipo: sel(S.dados.tabelas.Ocorrencia_Tipo.map(o => [o.Ocorrencia_Tipo_ID, o.Nome]), 'OUTRA'),
+      oceq: !at.Sec_Equipamento && at.Sec_Ocorrencia ? selEquip(null, '— nenhuma (não é uma máquina)') : null };   // D202: sem secção de máquinas, a máquina escolhe-se no próprio problema
     const movs = [], maqs = [], meds = [], dM = h('div', {}), dQ = h('div', {}), dD = h('div', {});
     const tm = N.tiposMovimento(at.Atividade_ID).filter(t => t !== 'CORRECAO');   // a correção de stock faz-se pela contagem (D165): aqui só somava
     function maisMov() {
@@ -936,24 +942,52 @@
       'CAM-08': 'Cada contagem é uma fotografia daquele dia: não soma nem tira stock. O n.º atual de árvores de um lote é a última contagem desse lote e espécie. Escrever as árvores vivas e, à parte, as mortas encontradas nesta contagem (o total sai por consulta).',
       'CAM-02': 'As mudas recebidas no lote ficam em stock no lote até serem plantadas: a plantação consome-as. Depois contam-se como árvores pela contagem de árvores (CAM-08), sem código por árvore; só as árvores especiais têm registo próprio.'
     };
+    // D201 (P88): quem trabalhou (opcional). Cada pessoa numa etiqueta com ✕, sem repetidos; o n.º de trabalhadores sobe sozinho até ao n.º de
+    // pessoas e pode ser maior (alerta «sem nome», não impede); nunca menor (recusa). O campo escondido guarda a lista para editar (D169).
+    const pes = [], escP = selPessoa(null, 'Acrescentar pessoa…'), etiq = h('div', {}), guardaP = h('input', { type: 'hidden' });
+    const pintarP = () => {
+      guardaP.value = pes.join(',');
+      etiq.replaceChildren(...pes.map(n => h('span', { class: 'etiq', style: 'display:inline-block;background:#fff;border:2px solid var(--g2);border-radius:16px;padding:4px 6px 4px 12px;margin:6px 6px 0 0;font-size:15px' },
+        `${N.nomePessoa(n) || '?'} (${n}) `, h('button', { type: 'button', class: 'x', title: 'tirar', style: 'border:0;background:none;font-size:17px;color:var(--err);cursor:pointer;padding:0 4px',
+          onclick: () => { pes.splice(pes.indexOf(n), 1); pintarP(); } }, '✕'))));
+      const nt = N.num(c.nt.value);
+      if (pes.length && (nt == null || nt < pes.length)) c.nt.value = pes.length;
+    };
+    escP.onchange = () => {
+      const n = escP.value;
+      if (!n) return;
+      if (pes.includes(n)) aviso(`${N.nomePessoa(n) || n} já está na lista.`); else pes.push(n);
+      escP.value = '';
+      const cx = escP.previousElementSibling;
+      if (cx && cx.classList && cx.classList.contains('pesq')) { cx.value = ''; if (cx.oninput) cx.oninput(); }
+      pintarP();
+    };
+    guardaP.onchange = () => { pes.splice(0, pes.length, ...new Set(guardaP.value ? guardaP.value.split(',').filter(Boolean) : [])); pintarP(); };
+    c.nt.onchange = () => {
+      const nt = N.num(c.nt.value);
+      if (pes.length && (nt == null || nt < pes.length)) { c.nt.value = pes.length; aviso(`O n.º de trabalhadores não pode ser menor do que as ${pes.length} pessoas escolhidas.`); }
+    };
     corpo.replaceChildren(h('div', { class: 'info' }, at.Descricao || at.Nome), AJUDA[at.Atividade_ID] ? h('div', { class: 'info' }, AJUDA[at.Atividade_ID]) : '',
       h('div', { class: 'dois' }, campo('Data', c.data), campo('Equipa', c.eq)), campo('Onde', c.lote),
-      h('div', { class: 'dois' }, cxQ, campo('N.º de trabalhadores', c.nt)),
-      dG,
-      h('div', { class: 'dois' }, campo('Hora de início', c.hi), campo('Hora de fim', c.hf)),
+      // D202: reportar um problema (MNT-04) não é um trabalho: sem quantidade, pessoas nem horas
+      ...(at.Atividade_ID === 'MNT-04' ? [] : [h('div', { class: 'dois' }, cxQ, campo('N.º de trabalhadores', c.nt)),
+        campo('Quem trabalhou', escP, 'opcional · o n.º de trabalhadores acerta-se sozinho'), etiq, guardaP,
+        dG,
+        h('div', { class: 'dois' }, campo('Hora de início', c.hi), campo('Hora de fim', c.hf))]),
       ...sec(tm.length ? at.Sec_Movimento : '', 'Materiais e produtos', dM, maisMov, '+ material ou produto'), ...sec(at.Sec_Equipamento, 'Máquinas', dQ, maisMaq, '+ máquina'),
       ...sec(at.Sec_Estado_Equip, 'Estado da máquina no fim', dE, maisEst, '+ estado de outra máquina'),
       ...sec(at.Sec_Medicao, 'Medições', dD, maisMed, '+ medição'),
       ...sec(at.Sec_Estado_Arvore, 'Estado das árvores', dA, maisArv, '+ árvore'),
       ...(at.Sec_Ocorrencia ? [h('h2', {}, at.Sec_Ocorrencia === 'O' ? 'Problema ou avaria (obrigatório)' : 'Problema ou avaria (se houve)'), c.octipo,
-        h('div', { style: 'margin-top:8px' }, c.oc)] : []), campo('Observações', c.obs),
-      btn('Guardar registo', () => registar(() => N.atividade({ atividade: at.Atividade_ID, data: c.data.value, lote: c.lote.value, equipa: c.eq.value, quantidade: c.q.value, n_trab: c.nt.value, hora_ini: c.hi.value,
+        c.oceq ? h('div', { style: 'margin-top:8px' }, campo('Máquina ou equipamento', c.oceq, 'se for o caso')) : '',
+        h('div', { style: 'margin-top:8px' }, campo(at.Atividade_ID === 'MNT-04' ? 'O que se passa e onde exatamente' : 'Descrição', c.oc))] : []), campo('Observações', c.obs),
+      btn('Guardar registo', () => registarComAlerta(() => N.alertaPessoas(c.nt.value, pes.length), c.obs, () => N.atividade({ atividade: at.Atividade_ID, data: c.data.value, lote: c.lote.value, equipa: c.eq.value, quantidade: c.q.value, n_trab: c.nt.value, hora_ini: c.hi.value, pessoas: pes.slice(),
         quadrados: [...escolhidos], ciclo_novo: !!(chkCiclo && chkCiclo.checked),
         hora_fim: c.hf.value, obs: c.obs.value, movimentos: movs.map(r => ({ tipo: r.tipo.value, item: r.item.value, batch: r.batch.value, qtd: r.q.value, obs: ['PERDA', 'ABATE'].includes(r.tipo.value) ? r.obs.value : '' })),
         maquinas: maqs.map(r => ({ equipamento: r.e.value, operador: r.op.value, horas: r.hrs.value, contador: r.cont.value })), medicoes: meds.map(r => ({ parametro: r.p.value, valor: r.v.value, especie: r.e.value })),
         estados_equip: ests.map(r => ({ equipamento: r.e.value || (maqs[0] ? maqs[0].e.value : ''), valor: r.v.value })),
         estados_arvore: arvs.map(r => ({ arvore: r.a.value, atributo: r.at.value, valor: r.v ? r.v.value : '' })),
-        ocorrencia: { tipo: c.octipo.value, descricao: c.oc.value }, causa_nas_baixas: true }), atividade)));
+        ocorrencia: { tipo: c.octipo.value, descricao: c.oc.value, equipamento: c.oceq ? c.oceq.value : '' }, causa_nas_baixas: true }), atividade)));
   }
 
   // ------------------------------------------------------------ stock e registos
@@ -1170,6 +1204,19 @@
         const falta = ['Estado da máquina no fim (obrigatório)', 'Problema ou avaria (obrigatório)'].filter(x => !txt.includes(x));
         res.push(`mnt02:${falta.length ? 'ERRO falta ' + falta.join(' e ') + ' [' + s.value + ']' : 'ok'}`);
       } catch (e) { res.push('mnt02:ERRO ' + e.message); }
+      try {   // D201: quem trabalhou — 2 pessoas → n.º 2, sem repetidos; baixar para 1 volta a 2. D202: «Reportar problema» sem pessoas nem horas, com a máquina
+        atividade(); const s = $('#ecra select'); s.value = 'CAM-03'; s.onchange();
+        const escP = Array.from(document.querySelectorAll('#ecra select')).find(x => Array.from(x.options).some(o => o.textContent === 'Acrescentar pessoa…'));
+        const ns = Object.keys(I.colab).slice(0, 2);
+        [ns[0], ns[1], ns[0]].forEach(n => { escP.value = n; escP.onchange(); });
+        const nt = Array.from(document.querySelectorAll('#ecra label')).find(l => l.textContent.startsWith('N.º de trabalhadores')).parentElement.querySelector('input');
+        const ok1 = nt.value === '2' && document.querySelectorAll('#ecra .etiq').length === 2;
+        nt.value = '1'; nt.onchange();
+        const ok2 = nt.value === '2';
+        atividade('MNT-04'); const txt = $('#ecra').textContent;
+        const ok3 = !txt.includes('N.º de trabalhadores') && txt.includes('Máquina ou equipamento') && txt.includes('Problema ou avaria (obrigatório)');
+        res.push(`pessoas:${ok1 && ok2 && ok3 ? 'ok' : 'ERRO ' + [ok1, ok2, ok3].join('/')}`);
+      } catch (e) { res.push('pessoas:ERRO ' + e.message); }
       try {   // melhoria 3 (D180): o n.º de ordem da colheita não se vê, mas editar mantém o mesmo código COL
         const lt = Object.values(I.lote).find(l => l.Lote_Tipo_ID === 'PLT').Lote_ID, esp = N.especiesComFruto().find(x => !(S.dados.tabelas.Variedade || []).some(v => v.Especie_ID === x.Especie_ID));
         colheita(); const ss = Array.from(document.querySelectorAll('#ecra select'));

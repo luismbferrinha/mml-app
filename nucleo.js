@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-01c';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-02a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -173,10 +173,25 @@
     return Math.max(((S.dados.contadores || {}).col || {})[lote] || 0, S.cont.col[lote] || 0) + 1;
   };
   N.codigoColheita = (data, lote, ordem) => `COL-${data.replace(/-/g, '')}-${lote}-${pad(ordem, 3)}`;
-  function proximaEmbalagem(prefixo, ano) {
-    const k = `${prefixo}-${ano}`;
+  // D200: nas colheitas novas o fim do código é o n.º do tipo (Variedade.Codigo_Tipo: 001–004 cacau, 101–103 banana); sem n.º de tipo, o n.º de ordem
+  N.codigoTipo = v => { const c = String(((I.vari || {})[v] || {}).Codigo_Tipo || '').trim(); return /^\d{3}$/.test(c) ? c : ''; };
+  N.codigosDeTipo = () => new Set((S.dados.tabelas.Variedade || []).map(v => N.codigoTipo(v.Variedade_ID)).filter(Boolean));
+  N.codigoColheitaUsado = cod => Object.values(N.batches()).some(b => b.Codigo_Externo === cod);
+  // o n.º de ordem (frutos sem n.º de tipo) salta os números dos tipos e os códigos que já existem: nunca colide com uma colheita com tipo
+  N.proximaColheitaLivre = function (data, lote) {
+    const tipos = N.codigosDeTipo();
+    let n = N.proximaColheita(lote);
+    while (tipos.has(pad(n, 3)) || (data && N.codigoColheitaUsado(N.codigoColheita(data, lote, n)))) n++;
+    return n;
+  };
+  // D200: SAC/SEP/CX-AAAAMMDD-TTNNNN (TT = n.º do aparelho; NNNN = contador do aparelho para esse prefixo, recomeça em cada ano).
+  // Os já impressos (SAC-2026-0001…) ficam como estão; ao editar, um código antigo ou novo mantém-se (D149).
+  N.codigoEmbalagemValido = (prefixo, cod) => new RegExp(`^${prefixo}-(\\d{4}-\\d{4}|\\d{8}-\\d{6})$`).test(String(cod || ''));
+  function proximaEmbalagem(prefixo, data) {
+    const ano = data.slice(0, 4), t = tablet(), k = `${prefixo}|${ano}|${t}`;
     S.cont.emb[k] = Math.max(((S.dados.contadores || {}).emb || {})[k] || 0, S.cont.emb[k] || 0) + 1;
-    return `${prefixo}-${ano}-${pad(S.cont.emb[k], 4)}`;
+    exigir(S.cont.emb[k] <= 9999, `O aparelho ${t} já usou os 9999 números ${prefixo} de ${ano}.`);
+    return `${prefixo}-${data.replace(/-/g, '')}-${t.slice(1)}${pad(S.cont.emb[k], 4)}`;
   }
   N.proximoDocumento = function (tipo, consumir) {
     const k = `${tipo}|${tablet()}`, pre = (I.docTipo[tipo] || {}).Prefixo_Numero || `MML-${tipo}-`;
@@ -199,7 +214,7 @@
   // ---------------------------------------------------------------- construção das linhas
   function novoRegisto(tipo, resumo) {
     return { id: N.uuid(), tipo, criado_em: N.agora(), resumo, enviado: false, esquema: S.dados.esquema, app: N.VERSAO_APP,
-      tabelas: { Evento: [], Movimento: [], Batch: [], Medicao: [], Evento_Equipamento: [], Ocorrencia: [], Equipamento_Estado: [], Arvore_Estado: [], Documento: [], Documento_Linha: [] },
+      tabelas: { Evento: [], Movimento: [], Batch: [], Medicao: [], Evento_Equipamento: [], Ocorrencia: [], Equipamento_Estado: [], Arvore_Estado: [], Evento_Colaborador: [], Documento: [], Documento_Linha: [] },
       atualizar: { Documento: [], Documento_Linha: [] } };
   }
   function evento(r, f) {
@@ -264,9 +279,13 @@
     exigir(q > 0, `Falta a quantidade colhida (${it.Unidade_ID}).`);
     const temVar = (S.dados.tabelas.Variedade || []).some(v => v.Especie_ID === f.especie);
     exigir(!temVar || I.vari[f.variedade], 'Falta o tipo (variedade): uma colheita tem um só tipo.');
-    const ordem = N.num(f.ordem) || N.proximaColheita(f.lote);
-    const cod = N.codigoColheita(f.data, f.lote, ordem);
-    exigir(!Object.values(N.batches()).some(b => b.Codigo_Externo === cod && b.Item_ID === it.Item_ID), `O código ${cod} já existe: mudar o n.º de ordem.`);
+    // D200: com n.º do tipo o código é COL-AAAAMMDD-PLT-XXX-<tipo> (uma colheita por lote, dia e tipo); sem ele, o n.º de ordem
+    const tipoCod = temVar ? N.codigoTipo(f.variedade) : '';
+    const ordem = tipoCod ? 0 : (N.num(f.ordem) || N.proximaColheitaLivre(f.data, f.lote));
+    const cod = tipoCod ? `COL-${f.data.replace(/-/g, '')}-${f.lote}-${tipoCod}` : N.codigoColheita(f.data, f.lote, ordem);
+    exigir(!N.codigoColheitaUsado(cod), tipoCod
+      ? `A colheita ${cod} já existe (mesmo lote, dia e tipo): é a mesma colheita. Editar essa em «Os meus registos» (se já foi enviada, pedir a correção ao escritório).`
+      : `O código ${cod} já existe: mudar o n.º de ordem.`);
     const r = novoRegisto('colheita', `Colheita ${cod} · ${it.Nome} · ${N.fmt(q, 3)} ${it.Unidade_ID}`);
     const kg = it.Unidade_ID === 'kg' ? q : peso;
     const ev = evento(r, { Data: f.data, Atividade_ID: 'PRO-01', Lote_ID: f.lote, Equipa_ID: f.equipa || '', Quantidade_Executada: kg || q,
@@ -275,7 +294,7 @@
     mov(r, ev, 'PRODUCAO', it.Item_ID, f.lote, q, { Batch_GUID: b.Batch_GUID });
     if (it.Unidade_ID !== 'kg' && peso > 0) med(r, ev, 'PRO_PESO_FRUTOS', peso, { Batch_GUID: b.Batch_GUID });
     if (N.num(f.n_arvores) > 0) med(r, ev, 'PRO_N_ARVORES', N.num(f.n_arvores), { Batch_GUID: b.Batch_GUID });
-    S.cont.col[f.lote] = Math.max(S.cont.col[f.lote] || 0, ordem);
+    if (ordem) S.cont.col[f.lote] = Math.max(S.cont.col[f.lote] || 0, ordem);
     r.codigo = cod;
     return guardar(r);
   };
@@ -374,8 +393,8 @@
     if (itE.Unidade_ID === 'kg') exigir(saida <= s.Qtd + 0.011, `Não pode sair mais (${N.fmt(saida)} kg) do que entrou (${N.fmt(s.Qtd)} kg).`);
     const cod = s.batch.Codigo_Externo || s.batch.Batch_Codigo;
     // ex.: SEP-2026-0007 (escreve-se na folha em papel); ao editar (D169) mantém o código que já tinha, como nos sacos (D149)
-    const fixo = sep && new RegExp(`^${et.Prefixo_Codigo}-${f.data.slice(0, 4)}-\\d{4}$`).test(f.codigo_fixo || '') ? f.codigo_fixo : '';
-    const novo = sep ? (fixo || proximaEmbalagem(et.Prefixo_Codigo, f.data.slice(0, 4))) : '';
+    const fixo = sep && N.codigoEmbalagemValido(et.Prefixo_Codigo, f.codigo_fixo) ? f.codigo_fixo : '';   // D200: SEP-AAAAMMDD-TTNNNN
+    const novo = sep ? (fixo || proximaEmbalagem(et.Prefixo_Codigo, f.data)) : '';
     const r = novoRegisto('processamento', sep ? `${et.Etapa} ${novo} de ${cod} · entrada ${N.fmt(entrada, 3)} kg · ${N.nomeItem(itRes).toLowerCase()} ${N.fmt(residuo, 3)} kg`
       : `${et.Etapa} ${cod} · ${N.fmt(saida, 3)} kg de ${itS.Nome}`);
     const ev = evento(r, { Data: f.data, Data_Fim: f.data_fim, Atividade_ID: 'PRO-02', Lote_ID: f.local, Equipa_ID: f.equipa || '', Quantidade_Executada: sep ? entrada : saida,
@@ -409,9 +428,9 @@
     const r = novoRegisto('embalagem', '');
     r.codigos = [];
     // ao editar (D169), os sacos/caixas mantêm os códigos que já tinham (podem estar impressos); só os a mais levam número novo
-    const fixos = (f.codigos_fixos || []).filter(x => new RegExp(`^${pre}-${f.data.slice(0, 4)}-\\d{4}$`).test(x));
+    const fixos = (f.codigos_fixos || []).filter(x => N.codigoEmbalagemValido(pre, x));
     emb.forEach((e, i) => {
-      const liq = r3(e.bruto - e.tara), cod = fixos[i] || proximaEmbalagem(pre, f.data.slice(0, 4));
+      const liq = r3(e.bruto - e.tara), cod = fixos[i] || proximaEmbalagem(pre, f.data);
       const ev = evento(r, { Data: f.data, Atividade_ID: 'PRO-03', Lote_ID: s.Lote_ID, Quantidade_Executada: liq, Unidade_ID: 'kg', Documento_Ref: cod,
         Evento_Origem_GUID: s.batch.Evento_Criacao_GUID || '', Observacao: f.obs || '' });
       const b = batch(r, ev, { Item_ID: itS.Item_ID, Variedade_ID: s.batch.Variedade_ID || '', Lote_Origem_ID: s.batch.Lote_Origem_ID || '', Codigo_Externo: cod });
@@ -592,6 +611,12 @@
       exigir(!lista.length || lista.includes(String(x.valor).trim()), `«${at.Nome}» aceita só: ${lista.join(', ')}.`);
     });
     if (f.hora_ini && f.hora_fim) exigir(f.hora_fim >= f.hora_ini, 'A hora de fim é antes da hora de início.');
+    // D201 (P88): quem trabalhou (opcional). A mesma pessoa só uma vez; o n.º de trabalhadores nunca é menor do que as pessoas escolhidas
+    const pessoasTodas = (f.pessoas || []).map(x => String(x).trim()).filter(Boolean), pessoas = [...new Set(pessoasTodas)];
+    exigir(pessoas.length === pessoasTodas.length, 'A mesma pessoa está escolhida duas vezes.');
+    pessoas.forEach(n => exigir(I.colab[n], `O n.º mecanográfico ${n} não está na lista de colaboradores.`));
+    if (pessoas.length && N.num(f.n_trab) == null) f = Object.assign({}, f, { n_trab: pessoas.length });
+    exigir(!pessoas.length || N.num(f.n_trab) >= pessoas.length, `O n.º de trabalhadores (${N.num(f.n_trab)}) não pode ser menor do que as pessoas escolhidas (${pessoas.length}).`);
     // D186: quadrados escolhidos no desenho do lote → a área sai deles (e fica guardada a lista, para o progresso)
     const quads = [...new Set((f.quadrados || []).filter(Boolean))];
     let quadTxt = '';
@@ -639,7 +664,13 @@
       Duracao_h: N.num(oc.horas) == null ? '' : N.num(oc.horas) });
     estE.forEach(x => r.tabelas.Equipamento_Estado.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Equipamento_ID: x.equipamento, Atributo: 'Estado', Valor: x.valor }));
     estA.forEach(x => r.tabelas.Arvore_Estado.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Arvore_ID: x.arvore, Atributo: x.atributo, Valor: String(x.valor).trim() }));
+    pessoas.forEach(n => r.tabelas.Evento_Colaborador.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, N_Mec: Number(n) || n }));
     return guardar(r);
+  };
+  // D201: alerta que não impede: há trabalhadores sem nome
+  N.alertaPessoas = function (nTrab, nPessoas) {
+    const n = N.num(nTrab);
+    return nPessoas && n != null && n > nPessoas ? `${n - nPessoas} trabalhador(es) sem nome: ${n} no total, ${nPessoas} escolhido(s) na lista. Pode guardar assim.` : '';
   };
 
   // ---------------------------------------------------------------- enxertia do cacau (D160): garfos comprados e enxertia
