@@ -382,7 +382,7 @@
   function colheita() {
     marcar('colheita');
     const esp = N.especiesComFruto();
-    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(['PLT', 'MAT']), esp: sel(esp.map(e => [e.Especie_ID, e.Nome, e.rota ? 'Produtos principais' : 'Outros frutos'])),
+    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(N.locaisColheita()), esp: sel(esp.map(e => [e.Especie_ID, e.Nome, e.rota ? 'Produtos principais' : 'Outros frutos'])),
       vari: sel([], null, 'Escolher…'), q: inp('number'), peso: inp('number'), arv: inp('number', '', { step: '1' }), ordem: inp('number', '', { step: '1', readonly: true, tabindex: '-1' }), obs: h('textarea', {}) };
     const cxVar = campo('Tipo (variedade)', c.vari, 'uma colheita = um só tipo'), rotQ = h('label', {}), cxPeso = campo('Peso dos frutos inteiros (kg)', c.peso, 'se foi pesado');
     const cod = h('div', { class: 'codigo' }, '—');
@@ -394,7 +394,7 @@
       rotQ.textContent = it ? (it.Unidade_ID === 'kg' ? 'Peso colhido (kg)' : `Quantidade colhida (${it.Nome.toLowerCase()}, ${it.Unidade_ID})`) : 'Quantidade';
       cxPeso.hidden = !it || it.Unidade_ID === 'kg';
       // D200: com n.º do tipo (cacau, banana) o código acaba no tipo; sem ele, no n.º de ordem (fixo só ao editar: mantém o n.º do registo antigo)
-      const tc = vs.length ? N.codigoTipo(c.vari.value) : '';
+      const tc = N.tipoColheita(c.esp.value, c.vari.value);   // D205: sem variedades, o n.º da espécie (maracujá 501)
       if (!c.ordem.dataset.fixo) c.ordem.value = c.lote.value && !tc ? N.proximaColheitaLivre(c.data.value, c.lote.value) : '';
       const dia = String(c.data.value || '').replace(/-/g, '');
       cod.textContent = !c.lote.value || !c.data.value ? '—' : tc ? `COL-${dia}-${c.lote.value}-${tc}`
@@ -588,7 +588,9 @@
   function combustivel(aba) {
     aba = typeof aba === 'string' ? aba : 'a';
     marcar('combustivel', aba);
-    const locais = N.locaisCombustivel().map(l => [l.Lote_ID, N.nomeLote(l.Lote_ID), l.Lote_Tipo_ID === 'BID' ? 'Bidões' : 'Depósitos']), combs = N.combustiveis().map(i => [i.Item_ID, i.Nome]);
+    const grupo = l => ({ BID: 'Bidões', ARM: 'Armazéns' })[l.Lote_Tipo_ID] || 'Depósitos';
+    const locais = N.locaisCombustivel().map(l => [l.Lote_ID, N.nomeLote(l.Lote_ID), grupo(l)]);
+    const destinos = N.locaisCombustivel(true).map(l => [l.Lote_ID, N.nomeLote(l.Lote_ID), grupo(l)]), combs = N.combustiveis().map(i => [i.Item_ID, i.Nome]);
     const tabs = h('div', { class: 'tabs' }, [['a', '⛽ Abastecer'], ['e', '📥 Encher / receber'], ['c', '📏 Conferir']].map(([k, t]) => h('button', { class: aba === k ? 'on' : '', onclick: () => combustivel(k) }, t)));
     const data = inp('date', N.hoje(), { max: N.hoje() }), obs = h('textarea', {});
     const saldoTxt = l => l ? `no sistema: ${N.fmt(N.saldoCombustivel(l))} L` : '';
@@ -610,7 +612,7 @@
         btn('Guardar abastecimento', () => registar(() => N.abastecer({ data: data.value, hora: c.hora.value, origem: c.ori.value, combustivel: c.comb.value, equipamento: c.eq.value, finalidade: c.fin.value,
           litros: c.l.value, contador: c.cont.value, operador: c.op.value, cheio: c.cheio.checked, obs: obs.value }), () => combustivel('a'))));
     } else if (aba === 'e') {
-      const c = { dest: sel(locais, null, 'Escolher…'), comb: sel(combs), l: inp('number'), de: sel([['f', 'Do fornecedor (posto, camião)'], ['d', 'De outro depósito ou bidão']], 'f'), oriT: inp('text', '', { placeholder: 'nome do fornecedor' }),
+      const c = { dest: sel(destinos, null, 'Escolher…'), comb: sel(combs), l: inp('number'), de: sel([['f', 'Do fornecedor (posto, camião)'], ['d', 'De outro depósito ou bidão']], 'f'), oriT: inp('text', '', { placeholder: 'nome do fornecedor' }),
         oriL: sel(locais, null, 'Escolher…'), dt: sel(S.dados.tabelas.Documento_Tipo.filter(t => ['GT', 'GS', 'FAT'].includes(t.Documento_Tipo_ID)).map(t => [t.Documento_Tipo_ID, t.Nome]), 'GT'), dn: inp('text', '', { placeholder: 'n.º impresso' }), ld: inp('number') };
       const cxT = campo('Fornecedor', c.oriT), cxL = campo('Depósito de origem', c.oriL);
       const vis = () => { cxT.hidden = c.de.value !== 'f'; cxL.hidden = c.de.value === 'f'; }; c.de.onchange = vis;
@@ -620,7 +622,7 @@
           origem_lote: c.de.value === 'd' ? c.oriL.value : '', origem_texto: c.oriT.value, doc_tipo: c.dt.value, doc_numero: c.dn.value, obs: obs.value }), () => combustivel('e'))));
       vis();
     } else {
-      const loc = sel(locais, null, 'Escolher…'), l = inp('number'), inf = h('div', { class: 'info' }, 'Escolher o depósito ou o bidão.');
+      const loc = sel(locais, null, 'Escolher…'), l = inp('number'), inf = h('div', { class: 'info' }, 'Escolher o depósito, o bidão ou o armazém.');
       loc.onchange = () => { inf.textContent = `Saldo ${saldoTxt(loc.value)}. Medir o que lá está e escrever os litros.`; };
       ecra('Combustível', tabs, campo('Data', data), campo('Depósito ou bidão', loc), inf, campo('Litros medidos', l), campo('Observações', obs),
         btn('Guardar conferência', () => registar(() => N.conferencia({ data: data.value, local: loc.value, litros: l.value, obs: obs.value }), () => combustivel('c'))));

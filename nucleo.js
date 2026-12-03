@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-02c';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-03a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -175,7 +175,14 @@
   N.codigoColheita = (data, lote, ordem) => `COL-${data.replace(/-/g, '')}-${lote}-${pad(ordem, 3)}`;
   // D200: nas colheitas novas o fim do código é o n.º do tipo (Variedade.Codigo_Tipo: 001–004 cacau, 101–103 banana); sem n.º de tipo, o n.º de ordem
   N.codigoTipo = v => { const c = String(((I.vari || {})[v] || {}).Codigo_Tipo || '').trim(); return /^\d{3}$/.test(c) ? c : ''; };
-  N.codigosDeTipo = () => new Set((S.dados.tabelas.Variedade || []).map(v => N.codigoTipo(v.Variedade_ID)).filter(Boolean));
+  // D205: as espécies sem variedades têm o n.º na espécie (Especie.Codigo_Tipo; maracujá 501; faixas: 001–099 cacau, 101–199 banana, 501+ outras)
+  N.codigoTipoEspecie = e => { const c = String(((I.esp || {})[e] || {}).Codigo_Tipo || '').trim(); return /^\d{3}$/.test(c) ? c : ''; };
+  N.temVariedades = e => (S.dados.tabelas.Variedade || []).some(v => v.Especie_ID === e);
+  N.tipoColheita = (e, v) => N.temVariedades(e) ? N.codigoTipo(v) : N.codigoTipoEspecie(e);
+  N.codigosDeTipo = () => new Set([...(S.dados.tabelas.Variedade || []).map(v => N.codigoTipo(v.Variedade_ID)),
+    ...(S.dados.tabelas.Especie || []).map(e => N.codigoTipoEspecie(e.Especie_ID))].filter(Boolean));
+  // locais de colheita: os da atividade PRO-01 na biblioteca (PLT, MAT, CLT, CST…); sem lista, plantação ou mata
+  N.locaisColheita = () => String(((I.ativ || {})['PRO-01'] || {}).Lote_Tipos_Permitidos || 'PLT,MAT').split(',').filter(Boolean);
   N.codigoColheitaUsado = cod => Object.values(N.batches()).some(b => b.Codigo_Externo === cod);
   // o n.º de ordem (frutos sem n.º de tipo) salta os números dos tipos e os códigos que já existem: nunca colide com uma colheita com tipo
   N.proximaColheitaLivre = function (data, lote) {
@@ -274,13 +281,13 @@
     const esp = N.especiesComFruto().find(e => e.Especie_ID === f.especie);
     exigir(esp, 'Falta escolher o produto colhido.');
     const lote = I.lote[f.lote];
-    exigir(lote && ['PLT', 'MAT'].includes(lote.Lote_Tipo_ID), 'A colheita faz-se num lote de plantação ou numa mata.');
+    exigir(lote && N.locaisColheita().includes(lote.Lote_Tipo_ID), `A colheita faz-se num local do tipo ${N.locaisColheita().join(', ')}.`);
     const it = I.item[esp.Item_ID], q = N.num(f.quantidade), peso = N.num(f.peso_kg);
     exigir(q > 0, `Falta a quantidade colhida (${it.Unidade_ID}).`);
     const temVar = (S.dados.tabelas.Variedade || []).some(v => v.Especie_ID === f.especie);
     exigir(!temVar || I.vari[f.variedade], 'Falta o tipo (variedade): uma colheita tem um só tipo.');
     // D200: com n.º do tipo o código é COL-AAAAMMDD-PLT-XXX-<tipo> (uma colheita por lote, dia e tipo); sem ele, o n.º de ordem
-    const tipoCod = temVar ? N.codigoTipo(f.variedade) : '';
+    const tipoCod = N.tipoColheita(f.especie, f.variedade);   // D205: sem variedades, o n.º da espécie
     const ordem = tipoCod ? 0 : (N.num(f.ordem) || N.proximaColheitaLivre(f.data, f.lote));
     const cod = tipoCod ? `COL-${f.data.replace(/-/g, '')}-${f.lote}-${tipoCod}` : N.codigoColheita(f.data, f.lote, ordem);
     exigir(!N.codigoColheitaUsado(cod), tipoCod
@@ -516,7 +523,10 @@
   };
 
   // ---------------------------------------------------------------- combustível
-  N.locaisCombustivel = () => Object.values(I.lote).filter(l => l.Lote_Tipo_ID === 'BID' || (l.Lote_Tipo_ID === 'DEP' && /ombust/i.test(l.Nome || '')));
+  // P46 (Luís, 2026-12-03): a gasolina de Mongo Macongo fica no armazém (ARM-003), sem bidões numerados. Um armazém recebe combustível
+  // («Encher / receber»: todos os armazéns) e aparece para abastecer e conferir enquanto tiver combustível no sistema.
+  N.locaisCombustivel = todosArmazens => Object.values(I.lote).filter(l => l.Lote_Tipo_ID === 'BID' || (l.Lote_Tipo_ID === 'DEP' && /ombust/i.test(l.Nome || ''))
+    || (l.Lote_Tipo_ID === 'ARM' && (todosArmazens || N.saldoCombustivel(l.Lote_ID) > EPS)));
   N.combustiveis = () => Object.values(I.item).filter(i => i.Item_Tipo_ID === 'MAT-COM');
   N.abastecer = function (f) {
     const q = N.num(f.litros), it = I.item[f.combustivel];
@@ -543,7 +553,7 @@
     exigir(it, 'Falta escolher o combustível.');
     exigir(q > 0, 'Faltam os litros recebidos.');
     exigir(I.docTipo[f.doc_tipo] && String(f.doc_numero || '').trim(), 'Falta o tipo e o número da guia ou da fatura.');
-    exigir(I.lote[f.destino], 'Falta o destino (depósito ou bidão).');
+    exigir(I.lote[f.destino], 'Falta o destino (depósito, bidão ou armazém).');
     const deDeposito = !!f.origem_lote;
     exigir(deDeposito || String(f.origem_texto || '').trim(), 'Falta a origem (fornecedor ou depósito).');
     exigir(!deDeposito || f.origem_lote !== f.destino, 'A origem e o destino são o mesmo.');
