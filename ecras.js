@@ -294,7 +294,8 @@
       h('div', { class: 'cartao' }, h('div', { class: 't' }, '✔ ' + r.resumo), h('div', { class: 's' }, 'Guardado neste aparelho. Enviar no fim do dia em «Os meus registos».')),
       codigos.length ? h('div', { class: 'info' }, r.tipo === 'guia' ? 'Número da guia: escrever no papel que segue com a mercadoria.' :
         r.tipo === 'embalagem' ? 'Escrever estes códigos nas embalagens (um por saco ou caixa):' :
-        r.tipo === 'enxertia' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas enxertadas:' : r.tipo === 'garfos' ? 'Escrever este código nos garfos (ou no saco que os guarda):' : r.tipo === 'inventario_mudas' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas contado:' : 'Escrever este código na ficha e na placa do lote:') : null,
+        r.tipo === 'enxertia' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas enxertadas:' : r.tipo === 'garfos' ? 'Escrever este código nos garfos (ou no saco que os guarda):' : r.tipo === 'inventario_mudas' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas contado:' :
+        r.tipo === 'entrada_cofre' ? 'Escrever este código no saco das sementes (ou num papel junto dos rizomas):' : 'Escrever este código na ficha e na placa do lote:') : null,
       codigos.map(c => h('div', { class: 'codigo' }, c)),
       r.diferenca != null && Math.abs(r.diferenca) > 5 ? h('div', { class: 'info' }, `Diferença de ${N.fmt(r.diferenca)} L em relação ao saldo do sistema: comunicar à chefia hoje.`) : null,
       r.tipo === 'guia' ? btn('Imprimir guia', () => imprimirGuia(r)) : null,
@@ -305,7 +306,7 @@
   function inicio() {
     if (!S.dados) return semDados();
     if (!S.cfg || !S.cfg.tablet) return configuracao();
-    const nProc = N.stockPara('PRO-02').length, nEmb = N.stockPara('PRO-03').length, nGuias = N.guiasAbertas().length, nEnv = N.porEnviar().length;
+    const nProc = N.stockPara('PRO-02').length, nEmb = N.stockPara('PRO-03').length, nGuias = N.guiasAbertas().length, nEnv = N.porEnviar().length, nGuiasM = N.guiasDeMudas().length;
     const fora = N.enviadosForaDaBD(), nConf = fora.espera.length;
     const tile = (ic, txt, sub, fn, cls) => h('button', { class: 'tile ' + (cls || ''), onclick: fn }, h('span', { class: 'ic' }, ic), h('span', {}, txt, h('br'), h('small', {}, sub)));
     ecra('', avisoEnviados(),
@@ -320,6 +321,7 @@
         tile('📦', 'Embalagem', nEmb ? `${nEmb} por embalar` : 'sacos e caixas', embalagem)),
       h('h2', {}, 'Viveiro e indústria'),
       h('div', { class: 'grelha' },
+        tile('🌱', 'Mudas', nGuiasM ? `${nGuiasM} guia(s) de mudas a caminho` : 'cofre, semear, carregar, plantar', mudas, nGuiasM ? 'aviso' : 'dest'),
         tile('🌿', 'Biopot', 'substrato, tubos e sementeira', biopot),
         tile('🌳', 'Enxertia', 'garfo na muda (CCN51)', enxertia),
         tile('✂️', 'Garfos recebidos', 'entrada de garfos comprados', garfos),
@@ -508,10 +510,13 @@
   }
 
   // ------------------------------------------------------------ guia de transporte
-  function guia() {
-    marcar('guia');
-    const c = { num: inp('text', N.proximoDocumento('GT', false), { readonly: true }), papel: h('input', { type: 'checkbox', style: 'width:auto;min-height:0' }), data: inp('date', N.hoje(), { max: N.hoje() }), ori: selLote(null), tipoDest: sel([['i', 'Outro local da Mamaland'], ['e', 'Fora da Mamaland (cliente, porto…)']], 'i'),
-      destL: selLote(null), destT: inp('text', '', { placeholder: 'nome do destino' }), ent: inp('text', '', { placeholder: 'cliente ou entidade' }), fin: sel([['Interno', 'Interno'], ['Venda', 'Venda'], ['Processamento', 'Processamento']], 'Interno'),
+  // modo 'mudas' (D214, Mudas › Carregar): só mudas, da estufa ou do viveiro para a fazenda (FAZ: ficam lá até serem plantadas)
+  function guia(modo) {
+    const soMudas = modo === 'mudas';
+    marcar('guia', soMudas ? 'mudas' : null);
+    const c = { num: inp('text', N.proximoDocumento('GT', false), { readonly: true }), papel: h('input', { type: 'checkbox', style: 'width:auto;min-height:0' }), data: inp('date', N.hoje(), { max: N.hoje() }),
+      ori: soMudas ? selLote(null, null, 'Escolher…', l => N.stockMudas().some(s => s.Lote_ID === l.Lote_ID)) : selLote(null), tipoDest: sel([['i', 'Outro local da Mamaland'], ['e', 'Fora da Mamaland (cliente, porto…)']], 'i'),
+      destL: soMudas ? selLote(['FAZ', 'EST', 'VIV']) : selLote(null), destT: inp('text', '', { placeholder: 'nome do destino' }), ent: inp('text', '', { placeholder: 'cliente ou entidade' }), fin: sel([['Interno', 'Interno'], ['Venda', 'Venda'], ['Processamento', 'Processamento']], 'Interno'),
       eq: selEquip(e => e.Matricula, 'Outra viatura'), mat: inp('text', '', { placeholder: 'matrícula' }), mot: selPessoa(null, 'Motorista de fora'), transp: inp('text', '', { placeholder: 'transportador / motorista de fora' }),
       hora: inp('time'), obs: h('textarea', {}) };
     const stockDiv = h('div', {}), livres = h('div', {}), linhasS = [], linhasL = [];
@@ -519,7 +524,11 @@
     function vis() { const i = c.tipoDest.value === 'i'; cxDL.hidden = !i; cxDT.hidden = i; if (!i && c.fin.value === 'Interno') c.fin.value = 'Venda'; if (i) c.fin.value = 'Interno'; cxMat.hidden = !!c.eq.value; cxTr.hidden = !!c.mot.value; }
     function carregarStock() {
       linhasS.length = 0;
-      const bat = N.batches(), ss = N.saldos().filter(s => s.Lote_ID === c.ori.value && I.item[s.Item_ID]);
+      const bat = N.batches(), ss = N.saldos().filter(s => s.Lote_ID === c.ori.value && I.item[s.Item_ID] && (!soMudas || I.item[s.Item_ID].Item_Tipo_ID === 'MUD'));
+      if (soMudas && c.ori.value && !c.destL.value) {   // por defeito a «Fazenda em geral» da mesma fazenda
+        const faz = Object.values(I.lote).find(l => l.Lote_Tipo_ID === 'FAZ' && l.Fazenda_ID === (I.lote[c.ori.value] || {}).Fazenda_ID);
+        if (faz) c.destL.value = faz.Lote_ID;
+      }
       stockDiv.replaceChildren(...(ss.length ? ss.map(s => {
         const q = inp('number', '', { placeholder: '0' }); linhasS.push({ s, q });
         const b = bat[s.Batch_GUID];
@@ -535,7 +544,8 @@
     // A caixa vem antes do número: ao editar repõe-se primeiro a caixa e depois o número gravado.
     c.papel.onchange = () => { c.num.readOnly = !c.papel.checked; c.num.value = c.papel.checked ? 'MML-GT-' : N.proximoDocumento('GT', false); };
     maisLivre();
-    ecra('Guia de transporte', h('div', { class: 'mut' }, 'Mudas, cacau, materiais e ferramentas que saem de um local. As mudas ficam em stock no destino até serem plantadas (CAM-02).'),
+    ecra(soMudas ? 'Carregar mudas' : 'Guia de transporte', soMudas ? h('div', { class: 'info' }, 'Mudas que saem da estufa ou do viveiro para a fazenda. Ficam na fazenda («Fazenda em geral») até serem plantadas: o lote do campo escolhe-se em Mudas › Plantar.')
+      : h('div', { class: 'mut' }, 'Mudas, cacau, materiais e ferramentas que saem de um local. As mudas ficam em stock no destino até serem plantadas (Mudas › Plantar).'),
       h('label', { style: 'display:flex;gap:10px;align-items:center' }, c.papel, 'Passar para a app uma guia já feita no bloco de papel'),
       h('div', { class: 'dois' }, campo('🔒 N.º da guia', c.num, 'a app dá-o; só muda se a guia for do bloco em papel (MML-GT-NNN)'), campo('Data', c.data)), campo('Origem', c.ori),
       campo('Para onde vai', c.tipoDest), cxDL, cxDT, h('div', { class: 'dois' }, campo('Finalidade', c.fin), campo('Hora de saída', c.hora)),
@@ -546,7 +556,7 @@
       campo('Observações', c.obs),
       btn('Guardar guia', () => registar(() => N.guia({ numero: c.num.value, data: c.data.value, origem: c.ori.value, destino_lote: c.tipoDest.value === 'i' ? c.destL.value : '', destino_texto: c.destT.value, entidade: c.ent.value,
         finalidade: c.fin.value, equipamento: c.eq.value, matricula: c.mat.value, motorista: c.mot.value, transportador: c.transp.value, hora_saida: c.hora.value, obs: c.obs.value,
-        linhas_stock: linhasS.map(l => ({ Item_ID: l.s.Item_ID, Batch_GUID: l.s.Batch_GUID, qtd: l.q.value })), linhas_livres: linhasL.map(l => ({ descricao: l.d.value, qtd: l.q.value, unidade: l.u.value })) }), guia)));
+        linhas_stock: linhasS.map(l => ({ Item_ID: l.s.Item_ID, Batch_GUID: l.s.Batch_GUID, qtd: l.q.value })), linhas_livres: linhasL.map(l => ({ descricao: l.d.value, qtd: l.q.value, unidade: l.u.value })) }), () => guia(modo))));
     vis(); carregarStock();
   }
   // Imprimir guia (D170): página de impressão feita no aparelho, sem rede. O PDF oficial continua a sair no escritório (gerar_documentos.py).
@@ -678,9 +688,11 @@
     if (c.nt) c.nt.oninput = c.tl.oninput = c.tc.oninput = porTab;
     const caixa = r => h('div', { class: 'cartao' }, h('div', { class: 't' }, r.b.rotulo, r.b.opc ? h('span', { class: 'etq' }, 'se houver') : null), r.b.nota ? h('div', { class: 'mut' }, r.b.nota) : null,
       r.st || r.item, h('div', { style: 'margin-top:8px' }, r.q), r.dest ? h('div', { style: 'margin-top:8px' }, r.dest) : null);
-    const aviso0 = semStock.length ? h('div', { class: 'info' }, h('b', {}, `Não há ${semStock.map(b => b.rotulo.toLowerCase()).join(' nem ')} em stock. `),
+    const aviso0 = !semStock.length ? null : cfg.semStockCofre ? h('div', { class: 'info' }, h('b', {}, `Não há ${semStock.map(b => b.rotulo.toLowerCase()).join(' nem ')} em stock. `),
+      'Tudo entra primeiro no cofre de sementes (D214).', h('div', {}, h('button', { class: 'btn sec peq', type: 'button', onclick: entradaCofre }, 'Entrada no cofre'))) :
+      h('div', { class: 'info' }, h('b', {}, `Não há ${semStock.map(b => b.rotulo.toLowerCase()).join(' nem ')} em stock. `),
       'Dar entrada primeiro: «Contagem de stock» › lote novo (o que já existe) ou, se foi comprado, «Outra atividade» › Receção e compras.',
-      h('div', {}, h('button', { class: 'btn sec peq', type: 'button', onclick: contagem }, 'Contagem de stock'), h('button', { class: 'btn sec peq', type: 'button', onclick: atividade }, 'Outra atividade'))) : null;
+      h('div', {}, h('button', { class: 'btn sec peq', type: 'button', onclick: contagem }, 'Contagem de stock'), h('button', { class: 'btn sec peq', type: 'button', onclick: atividade }, 'Outra atividade')));
     ecra(cfg.titulo, cfg.passo ? h('div', { class: 'etq', style: 'margin:0 0 6px' }, cfg.passo) : null, h('div', { class: 'info' }, cfg.info), aviso0,
       h('div', { class: 'dois' }, campo('Data', c.data), campo(cfg.rotuloLote || 'Onde', c.lote)),
       h('div', { class: 'dois' }, campo('Hora de início', c.hi), campo('Hora de fim', c.hf)), horas,
@@ -699,7 +711,7 @@
         });
         const principal = blocos.find(r => r.b.principal && valorBloco(r));
         const medicoes = c.nt && N.num(c.nt.value) > 0 ? [{ parametro: 'VIV_N_TABULEIROS', valor: c.nt.value }, { parametro: 'VIV_ALVEOLOS', valor: N.num(c.tl.value) * N.num(c.tc.value) }].filter(m => I.param[m.parametro] && N.num(m.valor) > 0) : [];
-        return N.atividade({ atividade: cfg.atividade, data: c.data.value, lote: c.lote.value, obs: [cfg.passo, ap, c.obs.value].filter(Boolean).join('. '), movimentos, medicoes,
+        return N.atividade({ atividade: cfg.atividade, ecra_proprio: !!cfg.ecraProprio, data: c.data.value, lote: c.lote.value, obs: [cfg.passo, ap, c.obs.value].filter(Boolean).join('. '), movimentos, medicoes,
           hora_ini: c.hi.value, hora_fim: c.hf.value, quantidade: principal ? principal.q.value : '',
           maquinas: c.eq && c.eq.value ? [{ equipamento: c.eq.value, operador: c.op.value, horas: N.horasEntre(c.hi.value, c.hf.value) }] : [] });
       }, () => cfg.volta())));
@@ -745,6 +757,91 @@
       blocos: [{ rotulo: 'Charume ou produto usado', tipo: 'CONSUMO', filtro: tipoItem('ACAB'), doStock: true, opc: true },
         { rotulo: 'Outro material usado', tipo: 'CONSUMO', filtro: tipoItem('MAT-INP'), opc: true },
         { rotulo: 'Biofertilizante produzido', tipo: 'PRODUCAO', filtro: i => ['ACAB-003', 'ACAB-004'].includes(i.Item_ID) }] });
+  }
+
+  // ------------------------------------------------------------ Mudas (D214, S4 da D212): cofre → semear → carregar → plantar; contar e morreram
+  function mudas() {
+    marcar(null);
+    const nG = N.guiasDeMudas().length;
+    const tile = (ic, txt, sub, fn, cls) => h('button', { class: 'tile ' + (cls || ''), onclick: fn }, h('span', { class: 'ic' }, ic), h('span', {}, txt, h('br'), h('small', {}, sub)));
+    ecra('Mudas', h('div', { class: 'info' }, 'Tudo começa no cofre de sementes (também os rizomas). Do cofre semeia-se no pote, na estufa ou no lote; as mudas carregam-se para a fazenda e plantam-se no lote do campo.'),
+      h('div', { class: 'grelha' },
+        tile('①', 'Entrada no cofre', 'sementes e rizomas: compra, oferta, ação social', entradaCofre),
+        tile('②', 'Semear', 'no pote, na estufa ou no lote', semear),
+        tile('③', 'Carregar', 'da estufa para a fazenda (guia)', () => guia('mudas')),
+        tile('④', 'Plantar', nG ? `${nG} guia(s) a caminho` : 'no lote do campo', plantar, nG ? 'aviso' : 'dest'),
+        tile('⑤', 'Contar', 'quantas mudas há', () => contagem('mudas')),
+        tile('⑥', 'Morreram', 'mudas ainda não plantadas', morreram)));
+  }
+  function entradaCofre() {
+    marcar('entradaCofre');
+    const sem = Object.values(I.item).filter(i => i.Item_Tipo_ID === 'SEM' && N.sim(i.Ativo == null ? 'S' : i.Ativo)).sort((a, b) => a.Nome.localeCompare(b.Nome, 'pt'));
+    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(['CFS']), item: sel(sem.map(i => [i.Item_ID, `${i.Nome} (${i.Unidade_ID})`]), null, 'Escolher…'),
+      q: inp('number', '', { placeholder: 'quantidade' }), ori: sel(N.ORIGENS_COFRE.map(o => [o, o]), null, 'Escolher…'), forn: inp('text', '', { placeholder: 'fornecedor, pessoa ou comunidade' }),
+      dt: sel(S.dados.tabelas.Documento_Tipo.filter(t => ['GT', 'GS', 'FAT'].includes(t.Documento_Tipo_ID)).map(t => [t.Documento_Tipo_ID, t.Nome]), 'FAT'), dn: inp('text', '', { placeholder: 'n.º impresso' }), obs: h('textarea', {}) };
+    const cxDoc = h('div', {}, h('h2', {}, 'Guia ou fatura'), h('div', { class: 'mut' }, 'Obrigatório na compra; numa oferta ou ação social só se houver papel.'), h('div', { class: 'dois' }, campo('Documento', c.dt), campo('Número', c.dn)));
+    ecra('Entrada no cofre', h('div', { class: 'info' }, 'Sementes e rizomas que chegam de fora (compra, oferta ou ação social) entram sempre no cofre de sementes, mesmo que fiquem no chão à espera. Cada entrada fica com um código.'),
+      campo('Data', c.data), campo('Cofre', c.lote), campo('Sementes ou rizomas', c.item, 'os rizomas estão como «Sementes de …»'), campo('Quantidade', c.q),
+      h('div', { class: 'dois' }, campo('Origem', c.ori), campo('De quem', c.forn)), cxDoc, campo('Observações', c.obs),
+      btn('Guardar entrada', () => registar(() => N.entradaCofre({ data: c.data.value, lote: c.lote.value, item: c.item.value, qtd: c.q.value, origem: c.ori.value, fornecedor: c.forn.value,
+        doc_tipo: c.dt.value, doc_numero: c.dn.value, obs: c.obs.value }), entradaCofre)));
+  }
+  function semear() {
+    marcar(null);
+    const op = (n, t, s, fn) => h('div', { class: 'cartao', onclick: fn, style: 'cursor:pointer' }, h('div', { class: 't' }, `${n} ${t}`), h('div', { class: 's' }, s));
+    ecra('Semear', h('div', { class: 'info' }, 'As sementes (ou rizomas) saem sempre do cofre. Escolher onde se semeia.'),
+      op('②a', 'No pote (Biopot)', 'tubos + sementes nos tabuleiros, na estufa → mudas', sementeira),
+      op('②b', 'Na estufa ou no viveiro', 'em saco ou em canteiro → mudas', semearEstufa),
+      op('②c', 'No lote do campo', 'sementeira direta: não há mudas; as plantas contam-se depois como árvores (contagem de árvores)', semearLote));
+  }
+  function semearEstufa() {
+    guiado({ chave: 'semearEstufa', titulo: 'Semear na estufa', atividade: 'VIV-01', lotes: ['EST', 'VIV'], loteDefeito: 'EST-001', rotuloLote: 'Estufa ou viveiro onde ficam as mudas', volta: semearEstufa,
+      semStockCofre: true, info: 'Em saco ou em canteiro. As sementes saem do cofre; nasce um lote de mudas na estufa. Mudas = n.º de sacos ou de lugares semeados.',
+      blocos: [{ rotulo: 'Sementes usadas', tipo: 'CONSUMO', filtro: tipoItem('SEM'), doStock: true },
+        { rotulo: 'Sacos usados', tipo: 'CONSUMO', filtro: i => i.Item_ID === 'MAT-PRO-001', doStock: true, opc: true },
+        { rotulo: 'Mudas (lote novo)', tipo: 'PRODUCAO', filtro: i => i.Item_Tipo_ID === 'MUD' && !/enxertad/i.test(i.Nome), mesmaEspecieDe: 0, principal: true }] });
+  }
+  function semearLote() {
+    guiado({ chave: 'semearLote', titulo: 'Semear no lote', atividade: 'CAM-02', ecraProprio: true, lotes: ['PLT', 'CLT', 'CST'], rotuloLote: 'Lote do campo', volta: semearLote,
+      semStockCofre: true, info: 'Sementeira direta no lote do campo: as sementes (ou rizomas) saem do cofre. Não fica stock de mudas; as plantas contam-se depois na contagem de árvores (CAM-08).',
+      blocos: [{ rotulo: 'Sementes ou rizomas semeados', tipo: 'CONSUMO', filtro: tipoItem('SEM'), doStock: true, principal: true }] });
+  }
+  // Plantar (CAM-02): mudas da fazenda ou da estufa → lote do campo. As guias a caminho recebem-se aqui com um toque («Chegou tudo»).
+  function plantar() {
+    marcar('plantar');
+    const bat = N.batches(), ss = N.stockMudas();
+    const opcoes = ss.map(s => [`${s.Batch_GUID}|${s.Lote_ID}`, N.rotuloStock(s, bat), N.nomeLote(s.Lote_ID)]);
+    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(['PLT', 'CLT', 'CST']), nt: inp('number', '', { step: '1' }), hi: inp('time'), hf: inp('time'), obs: h('textarea', {}) };
+    const linhas = [], dL = h('div', {});
+    function mais() {
+      const r = { st: sel(opcoes, null, ss.length ? 'Escolher as mudas…' : 'Não há mudas em stock'), q: inp('number', '', { placeholder: 'quantas se plantaram' }) };
+      linhas.push(r); dL.append(h('div', { class: 'cartao' }, r.st, h('div', { style: 'margin-top:8px' }, r.q)));
+    }
+    mais();
+    const guias = N.guiasDeMudas();
+    const caixaGuias = guias.length ? [h('h2', {}, 'Mudas a caminho (guias por receber)'),
+      h('div', { class: 'mut' }, 'Se as mudas da guia já chegaram, receber primeiro: passam a estar na lista de cima. Se faltou alguma, usar «Conferir».'),
+      guias.map(d => h('div', { class: 'cartao' }, h('div', { class: 't' }, `${d.Numero} · ${N.nomeLote(d.Lote_Origem_ID)} → ${N.nomeLote(d.Lote_Destino_ID)}`),
+        h('div', { class: 's' }, (d.linhas || []).map(l => `${N.fmt(l.Quantidade, 3)} ${l.Descricao || N.nomeItem(l.Item_ID)}`).join(' · ')),
+        h('button', { class: 'btn peq', type: 'button', onclick: async () => {
+          try { N.receberTudo(d.Documento_GUID, c.data.value); await persistir(); aviso(`Guia ${d.Numero} recebida.`, 'ok'); plantar(); } catch (e) { aviso(e.message); }
+        } }, 'Chegou tudo: receber'), h('button', { class: 'btn sec peq', type: 'button', onclick: () => receberUma(d) }, 'Conferir')))] : null;
+    ecra('Plantar', h('div', { class: 'info' }, 'Plantação e reposição de falhas no lote do campo. As mudas saem do sítio onde estão (fazenda ou estufa). Se há mais mudas do que o sistema diz, contar primeiro (Mudas › Contar).'),
+      caixaGuias, h('h2', {}, 'Plantação'), h('div', { class: 'dois' }, campo('Data', c.data), campo('Lote do campo', c.lote)),
+      h('h2', {}, 'Mudas plantadas'), dL, h('button', { class: 'btn sec peq', type: 'button', onclick: mais }, '+ outras mudas'),
+      h('div', { class: 'tres' }, campo('Trabalhadores', c.nt), campo('Hora de início', c.hi), campo('Hora de fim', c.hf)), campo('Observações', c.obs),
+      btn('Guardar plantação', () => registar(() => N.plantar({ data: c.data.value, lote: c.lote.value, n_trab: c.nt.value, hora_ini: c.hi.value, hora_fim: c.hf.value, obs: c.obs.value,
+        linhas: linhas.map(r => { const [b, l] = String(r.st.value).split('|'); return { batch: b, lote_origem: l, qtd: r.q.value }; }) }), plantar)));
+  }
+  function morreram() {
+    marcar('morreram');
+    const bat = N.batches(), ss = N.stockMudas();
+    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), st: sel(ss.map(s => [`${s.Batch_GUID}|${s.Lote_ID}`, N.rotuloStock(s, bat), N.nomeLote(s.Lote_ID)]), null, ss.length ? 'Escolher o lote de mudas…' : 'Não há mudas em stock'),
+      q: inp('number', '', { placeholder: 'quantas morreram' }), causa: inp('text', '', { placeholder: 'ex.: seca, fungo, partiram no transporte' }), obs: h('textarea', {}) };
+    ecra('Morreram', h('div', { class: 'info' }, 'Mudas que morreram antes de serem plantadas (na estufa, no viveiro ou na fazenda). Depois de plantadas são árvores: as mortas contam-se na contagem de árvores.'),
+      campo('Data', c.data), campo('Mudas', c.st), h('div', { class: 'dois' }, campo('Quantas morreram', c.q), campo('Causa', c.causa)), campo('Observações', c.obs),
+      btn('Guardar', () => registar(() => { const [b, l] = String(c.st.value).split('|');
+        return N.morreram({ data: c.data.value, batch: b, lote: l, qtd: c.q.value, causa: c.causa.value, obs: c.obs.value }); }, morreram)));
   }
 
   // ------------------------------------------------------------ enxertia do cacau (D160)
@@ -848,7 +945,7 @@
     const tipoNome = Object.fromEntries((S.dados.tabelas.Equipa_Tipo || []).map(t => [t.Equipa_Tipo_ID, t.Nome || t.Equipa_Tipo_ID]));
     const a = sel(ats.map(x => [x.Atividade_ID, `${x.Nome_App || x.Nome}`, tipoNome[x.Equipa_Tipo_ID] || x.Equipa_Tipo_ID]), null, 'Escolher…'), corpo = h('div', {});
     a.onchange = () => formAtividade(I.ativ[a.value], corpo);
-    ecra('Outra atividade', campo('Atividade', a), corpo);
+    ecra('Outra atividade', campo('Atividade', a), h('div', { class: 'mut' }, 'Plantação e sementeira no lote: no botão «Mudas» (D214). Enxertia: no botão «Enxertia».'), corpo);
     if (typeof pre === 'string' && I.ativ[pre]) { a.value = pre; a.onchange(); }   // ex.: Inventário biológico › Árvores = CAM-08
   }
   function formAtividade(at, corpo) {
@@ -1107,7 +1204,8 @@
   }
   // Editar (D169): reabre o mesmo ecrã com os valores gravados; ao gravar, o novo substitui o antigo; ao sair sem gravar, o antigo volta.
   const ABRIR = {
-    colheita: () => colheita(), guia: () => guia(), combustivel: a => combustivel(a), garfos: () => garfos(), enxertia: () => enxertia(), mudasInv: () => mudasInv(),
+    entradaCofre: () => entradaCofre(), semearEstufa: () => semearEstufa(), semearLote: () => semearLote(), plantar: () => plantar(), morreram: () => morreram(),   // D214
+    colheita: () => colheita(), guia: a => guia(a), combustivel: a => combustivel(a), garfos: () => garfos(), enxertia: () => enxertia(), mudasInv: () => mudasInv(),
     contagem: a => contagem(a), atividade: () => atividade(), substrato: () => substrato(), tubos: () => tubos(), sementeira: () => sementeira(), biofertilizante: () => biofertilizante(),
     etapa: a => { const s = N.stockPara('PRO-02').find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O lote de produção já não está à espera desta etapa.'); etapa(s); },
     embalar: a => { const s = N.paraEmbalar(true).find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O produto já não está por embalar.'); embalar(s); },
@@ -1187,6 +1285,7 @@
       const res = [];
       for (const [nome, fn] of [['inicio', inicio], ['colheita', colheita], ['processamento', processamento], ['embalagem', embalagem], ['guia', guia], ['receber', receber],
         ['combustivel-a', () => combustivel('a')], ['combustivel-e', () => combustivel('e')], ['combustivel-c', () => combustivel('c')], ['atividade', atividade], ['biopot', biopot], ['substrato', substrato], ['tubos', tubos], ['sementeira', sementeira], ['enxertia', enxertia], ['garfos', garfos], ['inventario-mudas', mudasInv], ['contagem', contagem], ['contagem-armazem', () => contagem('armazem')], ['contagem-sementes', () => contagem('sementes')], ['contagem-mudas', () => contagem('mudas')], ['inventario-bio', inventarioBio], ['cam08', () => atividade('CAM-08')], ['biofertilizante', biofertilizante], ['stock', stock],
+        ['mudas', mudas], ['entrada-cofre', entradaCofre], ['semear', semear], ['semear-estufa', semearEstufa], ['semear-lote', semearLote], ['carregar', () => guia('mudas')], ['plantar', plantar], ['morreram', morreram],   // D214
         ['registos', registos], ['configuracao', configuracao]]) {
         try { fn(); res.push(`${nome}:${/\[object /.test($('#ecra').textContent) ? 'ERRO [object] no ecrã' : $('#ecra').children.length}`); } catch (e) { res.push(`${nome}:ERRO ${e.message}`); }
       }

@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-03a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-05a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -592,11 +592,12 @@
   N.tiposMovimento = ativ => [...new Set((S.dados.tabelas.Atividade_Permissao || []).filter(p => p.Atividade_ID === ativ).map(p => p.Movimento_Tipo_ID))];
   N.itensPara = (ativ, tipo) => Object.values(I.item).filter(i => I.perm.has(`${ativ}|${tipo}|${i.Item_Tipo_ID}`)).sort((a, b) => a.Nome.localeCompare(b.Nome, 'pt'));
   // atividades que o formulário genérico não consegue gravar como o validador exige: só pelo ecrã guiado
-  N.SO_ECRA_PROPRIO = { 'VIV-06': 'Enxertia' };
+  // VIV-06: precisa das duas origens (D160). CAM-02 (D214): a plantação tem uma só porta, Mudas › Plantar (e a sementeira direta, Mudas › Semear no lote)
+  N.SO_ECRA_PROPRIO = { 'VIV-06': 'Enxertia', 'CAM-02': 'Mudas › Plantar' };
   N.atividade = function (f) {
     const a = I.ativ[f.atividade];
     exigir(a, 'Falta escolher a atividade.');
-    exigir(!N.SO_ECRA_PROPRIO[a.Atividade_ID], `«${a.Nome}» regista-se no ecrã «${N.SO_ECRA_PROPRIO[a.Atividade_ID]}» (precisa das duas origens, D160).`);
+    exigir(!N.SO_ECRA_PROPRIO[a.Atividade_ID] || f.ecra_proprio, `«${a.Nome}» regista-se no ecrã «${N.SO_ECRA_PROPRIO[a.Atividade_ID]}».`);
     const tipos = String(a.Lote_Tipos_Permitidos || '').split(',').filter(Boolean);
     exigir(I.lote[f.lote] && (!tipos.length || tipos.includes(I.lote[f.lote].Lote_Tipo_ID)), `«${a.Nome}» regista-se num local do tipo ${a.Lote_Tipos_Permitidos || 'qualquer'}.`);
     const movs = (f.movimentos || []).filter(m => m.item && N.num(m.qtd) > 0), maqs = (f.maquinas || []).filter(m => m.equipamento);
@@ -788,6 +789,72 @@
     return guardar(r);
   };
 
+  // ---------------------------------------------------------------- mudas (D214, S4 da D212): cofre → semear → carregar → plantar; contar e morreram
+  // Tudo o que se semeia ou planta entra primeiro no cofre de sementes (CFS), também os rizomas das ações sociais (Luís, 2026-12-05).
+  // Entrada no cofre (LOG-01): compra (COMPRA, com guia ou fatura) ou oferta / ação social (RECECAO, documento opcional); cada entrada é um lote (Batch)
+  // com a origem no Fornecedor (N23). A entrada das sementes das nossas árvores (laboratório) fica para a S9.
+  N.ORIGENS_COFRE = ['Compra', 'Oferta', 'Ação social'];
+  N.entradaCofre = function (f) {
+    const it = I.item[f.item], q = N.num(f.qtd), quem = String(f.fornecedor || '').trim(), compra = f.origem === 'Compra';
+    exigir(it && it.Item_Tipo_ID === 'SEM', 'Falta escolher as sementes (ou rizomas).');
+    exigir(q > 0, 'Falta a quantidade recebida.');
+    exigir(I.lote[f.lote] && I.lote[f.lote].Lote_Tipo_ID === 'CFS', 'As sementes e os rizomas entram num cofre de sementes.');
+    exigir(N.ORIGENS_COFRE.includes(f.origem), 'Falta a origem: compra, oferta ou ação social.');
+    exigir(quem, compra ? 'Falta o fornecedor.' : 'Falta quem deu (pessoa, comunidade ou entidade).');
+    const dn = String(f.doc_numero || '').trim();
+    exigir(!compra || (I.docTipo[f.doc_tipo] && dn), 'Uma compra precisa do tipo e do número da guia ou da fatura.');
+    exigir(!dn || I.docTipo[f.doc_tipo], 'Falta o tipo do documento.');
+    if (dn) documentoLivre(f.doc_tipo, dn);
+    const r = novoRegisto('entrada_cofre', `Entrada no cofre · ${N.fmt(q, 3)} ${it.Unidade_ID} de ${it.Nome} · ${f.origem}`);
+    let d = null;
+    if (dn) {
+      d = { Documento_GUID: N.uuid(), Documento_Tipo_ID: f.doc_tipo, Numero: dn, Data: f.data, Estado: 'Recebido', Finalidade: 'Interno',
+        Origem_Texto: quem, Lote_Destino_ID: f.lote, Recebido_Por: S.cfg.n_mec || '', Recebido_Em: f.data, Observacao: f.obs || '',
+        Criado_Em: N.agora(), Criado_Por: S.cfg.n_mec || '', Dispositivo_ID: tablet() };
+      r.tabelas.Documento.push(d);
+    }
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'LOG-01', Lote_ID: f.lote, Quantidade_Executada: q, Unidade_ID: it.Unidade_ID,
+      Documento_Ref: d ? `${f.doc_tipo} ${dn}` : '', Documento_GUID: d ? d.Documento_GUID : '', Observacao: [`Origem: ${f.origem}`, f.obs].filter(Boolean).join('. ') });
+    const b = batch(r, ev, { Item_ID: it.Item_ID, Lote_Origem_ID: '', Fornecedor: `${f.origem}: ${quem}` });
+    mov(r, ev, compra ? 'COMPRA' : 'RECECAO', it.Item_ID, f.lote, q, { Batch_GUID: b.Batch_GUID });
+    if (d) r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: 1, Item_ID: it.Item_ID, Descricao: it.Nome, Batch_GUID: b.Batch_GUID,
+      Quantidade: q, Unidade_ID: it.Unidade_ID, Quantidade_Recebida: q });
+    r.codigo = b.Batch_Codigo;
+    return guardar(r);
+  };
+  const ehMuda = item => (I.item[item] || {}).Item_Tipo_ID === 'MUD';
+  N.stockMudas = () => N.saldos().filter(s => ehMuda(s.Item_ID) && s.Batch_GUID);
+  // guias por receber que levam mudas (para receber de uma vez no ecrã Plantar)
+  N.guiasDeMudas = () => N.guiasAbertas().filter(d => (d.linhas || []).some(l => ehMuda(l.Item_ID)));
+  // «Chegou tudo»: recebe a guia com as quantidades expedidas (a conferência linha a linha continua em «Receber guia»)
+  N.receberTudo = function (documento, data, hora) {
+    const d = N.guiasAbertas().find(x => x.Documento_GUID === documento);
+    exigir(d, 'A guia já não está por receber.');
+    return N.receberGuia({ documento, data: data || N.hoje(), hora_chegada: hora || '', obs: 'Chegou tudo (Mudas › Plantar)',
+      recebido: Object.fromEntries((d.linhas || []).map(l => [l.Linha_GUID, l.Quantidade])) });
+  };
+  // Plantar (CAM-02): o lote do campo escolhe-se lá; as mudas saem do sítio onde estão (fazenda, estufa ou viveiro), lote de mudas a lote de mudas.
+  // Não se planta mais do que o sistema tem: se houver mais mudas, conta-se primeiro (Mudas › Contar) — o validador recusa a saída sem entrada (N21).
+  N.plantar = function (f) {
+    const linhas = (f.linhas || []).filter(l => l.batch && N.num(l.qtd) > 0);
+    exigir(linhas.length, 'Falta escolher as mudas plantadas e quantas.');
+    const bat = N.batches();
+    linhas.forEach(l => exigir(bat[l.batch] && ehMuda(bat[l.batch].Item_ID), 'Só se plantam mudas.'));
+    const total = linhas.reduce((a, l) => a + N.num(l.qtd), 0);
+    return N.atividade({ atividade: 'CAM-02', ecra_proprio: true, data: f.data, lote: f.lote, quantidade: total, n_trab: f.n_trab, pessoas: f.pessoas,
+      hora_ini: f.hora_ini, hora_fim: f.hora_fim, obs: f.obs,
+      movimentos: linhas.map(l => ({ tipo: 'CONSUMO', item: bat[l.batch].Item_ID, batch: l.batch, lote: l.lote_origem, qtd: l.qtd })) });
+  };
+  // Morreram (VIV-03 · PERDA): só mudas ainda não plantadas; depois de plantadas são árvores e acertam-se pela contagem CAM-08 (Luís, 2026-12-05)
+  N.morreram = function (f) {
+    const bat = N.batches(), b = bat[f.batch];
+    exigir(b && ehMuda(b.Item_ID), 'Falta escolher o lote de mudas.');
+    exigir(N.num(f.qtd) > 0, 'Falta quantas morreram.');
+    exigir(String(f.causa || '').trim(), 'Falta a causa (ex.: seca, fungo, partiram no transporte).');
+    return N.atividade({ atividade: 'VIV-03', data: f.data, lote: f.lote, quantidade: f.qtd, obs: f.obs, causa_nas_baixas: true,
+      movimentos: [{ tipo: 'PERDA', item: b.Item_ID, batch: f.batch, lote: f.lote, qtd: f.qtd, obs: String(f.causa).trim() }] });
+  };
+
   // ---------------------------------------------------------------- envio e recibo (P83, D195)
   // Cada registo passa por: por enviar (enviado = false) → ficheiro criado (enviado = data e hora; pacote = nome do ficheiro)
   // → confirmado na BD (confirmado = data das listas que o trazem). Com o ficheiro criado, o registo já não se edita nem se apaga
@@ -864,7 +931,7 @@
   // registos deste aparelho que usam os lotes de produção ou os documentos criados por outro (D169: a recusa diz qual)
   const NOME_TIPO = { colheita: 'Colheita', processamento: 'Processamento', embalagem: 'Embalagem', guia: 'Guia de transporte', rececao: 'Receção de guia', abastecimento: 'Abastecimento',
     combustivel: 'Entrada de combustível', conferencia: 'Conferência de combustível', atividade: 'Atividade', garfos: 'Garfos recebidos', enxertia: 'Enxertia',
-    inventario_mudas: 'Inventário de mudas', contagem: 'Contagem de stock' };
+    inventario_mudas: 'Inventário de mudas', contagem: 'Contagem de stock', entrada_cofre: 'Entrada no cofre' };
   N.nomeTipoRegisto = t => NOME_TIPO[t] || t;
   N.codigoRegisto = r => r.codigo || (r.codigos || [])[0] || ((r.tabelas.Evento[0] || {}).Evento_Codigo) || '';
   N.descreverRegisto = r => `${N.nomeTipoRegisto(r.tipo)} ${N.codigoRegisto(r)} de ${((r.tabelas.Evento[0] || {}).Data || r.criado_em.slice(0, 10))}, gravado a ${r.criado_em.replace('T', ' às ').slice(0, 19)}`;
