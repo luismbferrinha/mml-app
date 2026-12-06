@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-06a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-07a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -269,13 +269,14 @@
   function guardar(r) { S.registos.push(r); return r; }
   // D222 (S10): assinaturas nas guias internas, com o dedo no ecrã (E = quem faz a guia, M = motorista, R = quem recebe). Opcionais (D192).
   // A imagem (JPEG) viaja no registo como as fotografias (r.fotos); o importador grava-a em MML_DB\Assinaturas.
-  N.PAPEIS_ASSINATURA = { E: 'Expedido', M: 'Motorista', R: 'Recebido' };
-  function assinar(r, ev, d, letra, nmec, dados) {
+  // D234 (FRM-ARM-03): F = a fiel de armazém, Lnn = quem levou o material da linha nn, Dnn = quem o devolveu (com a linha em Documento_Linha_GUID).
+  N.PAPEIS_ASSINATURA = { E: 'Expedido', M: 'Motorista', R: 'Recebido', F: 'Fiel', L: 'Levou', D: 'Devolveu' };
+  function assinar(r, ev, d, letra, nmec, dados, linha) {
     const x = String(dados || '').replace(/^data:image\/jpeg;base64,/, '');
     if (!x) return;
     exigir(x.startsWith('/9j/') && x.length <= N.MAX_FOTO_B64 && /^[A-Za-z0-9+/]+=*$/.test(x), 'A assinatura não ficou bem guardada: limpar e assinar outra vez.');
     const fic = `Assinaturas/${ev.Data.slice(0, 4)}/${ev.Data.slice(5, 7)}/${ev.Evento_Codigo}_${letra}.jpg`;
-    r.tabelas.Documento_Assinatura.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Documento_GUID: d.Documento_GUID, Papel: N.PAPEIS_ASSINATURA[letra], N_Mec: nmec || '', Ficheiro: fic });
+    r.tabelas.Documento_Assinatura.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Documento_GUID: d.Documento_GUID, Documento_Linha_GUID: linha || '', Papel: N.PAPEIS_ASSINATURA[letra[0]], N_Mec: nmec || '', Ficheiro: fic });
     (r.fotos = r.fotos || []).push({ ficheiro: fic, dados: x });
   }
   N.assinaturaDe = (r, papel) => { const l = ((r.tabelas || {}).Documento_Assinatura || []).find(a => a.Papel === papel), f = l && (r.fotos || []).find(x => x.ficheiro === l.Ficheiro);
@@ -295,8 +296,16 @@
     exigir(esp, 'Falta escolher o produto colhido.');
     const lote = I.lote[f.lote];
     exigir(lote && N.locaisColheita().includes(lote.Lote_Tipo_ID), `A colheita faz-se num local do tipo ${N.locaisColheita().join(', ')}.`);
-    const it = I.item[esp.Item_ID], q = N.num(f.quantidade), peso = N.num(f.peso_kg);
+    const it = I.item[esp.Item_ID], q = N.num(f.quantidade);
     exigir(q > 0, `Falta a quantidade colhida (${it.Unidade_ID}).`);
+    // P104 (D232): pesa-se com as caixas; o peso dos frutos (líquido, como o histórico) = pesado − n.º de caixas × peso de cada caixa
+    const bruto = N.num(f.peso_bruto), nCx = N.num(f.n_caixas) || 0, taraCx = N.num(f.tara_caixa);
+    let peso = N.num(f.peso_kg);
+    if (bruto != null && bruto > 0) {
+      exigir(!(nCx > 0) || (taraCx != null && taraCx >= 0), 'Falta o peso de cada caixa (vazia).');
+      peso = bruto - (nCx > 0 ? nCx * taraCx : 0);
+      exigir(peso > 0, `As caixas (${nCx} × ${N.fmt(taraCx, 2)} kg) pesam o mesmo ou mais do que o peso pesado (${N.fmt(bruto, 2)} kg): conferir os números.`);
+    }
     const temVar = (S.dados.tabelas.Variedade || []).some(v => v.Especie_ID === f.especie);
     exigir(!temVar || I.vari[f.variedade], 'Falta o tipo (variedade): uma colheita tem um só tipo.');
     // D200: com n.º do tipo o código é COL-AAAAMMDD-PLT-XXX-<tipo> (uma colheita por lote, dia e tipo); sem ele, o n.º de ordem
@@ -313,6 +322,12 @@
     const b = batch(r, ev, { Item_ID: it.Item_ID, Variedade_ID: temVar ? f.variedade : '', Lote_Origem_ID: f.lote, Codigo_Externo: cod });
     mov(r, ev, 'PRODUCAO', it.Item_ID, f.lote, q, { Batch_GUID: b.Batch_GUID });
     if (it.Unidade_ID !== 'kg' && peso > 0) med(r, ev, 'PRO_PESO_FRUTOS', peso, { Batch_GUID: b.Batch_GUID });
+    // o que se pesou fica em Medição (P80); com listas sem estes parâmetros (biblioteca anterior à D232) grava-se só o líquido
+    if (it.Unidade_ID !== 'kg' && peso > 0 && nCx > 0 && I.param.PRO_PESO_BRUTO_FRUTOS && I.param.PRO_N_CAIXAS && I.param.PRO_TARA_CAIXA) {
+      med(r, ev, 'PRO_PESO_BRUTO_FRUTOS', bruto, { Batch_GUID: b.Batch_GUID });
+      med(r, ev, 'PRO_N_CAIXAS', nCx, { Batch_GUID: b.Batch_GUID });
+      med(r, ev, 'PRO_TARA_CAIXA', taraCx, { Batch_GUID: b.Batch_GUID });
+    }
     if (N.num(f.n_arvores) > 0) med(r, ev, 'PRO_N_ARVORES', N.num(f.n_arvores), { Batch_GUID: b.Batch_GUID });
     if (ordem) S.cont.col[f.lote] = Math.max(S.cont.col[f.lote] || 0, ordem);
     r.codigo = cod;
@@ -504,6 +519,11 @@
     r.codigo = numero;
     return guardar(r);
   };
+  // P95 (D232): a guia por receber que um QR lido indica. O QR da app leva o n.º; o do escritório «n.º|data|Documento_GUID».
+  N.guiaDoQR = function (texto) {
+    const [num, , guid] = String(texto || '').trim().split('|');
+    return N.guiasAbertas().find(d => (guid && d.Documento_GUID === guid) || (num && d.Numero === num.trim())) || null;
+  };
   N.guiasAbertas = function () {
     const recebidas = new Set();
     S.registos.forEach(r => r.atualizar.Documento.forEach(u => { if (u.Estado === 'Recebido') recebidas.add(u.Documento_GUID); }));
@@ -534,6 +554,116 @@
     });
     r.atualizar.Documento.push({ Documento_GUID: d.Documento_GUID, Estado: 'Recebido', Recebido_Por: S.cfg.n_mec || '', Recebido_Em: f.data, Hora_Chegada: f.hora_chegada || '' });
     assinar(r, ev, d, 'R', S.cfg.n_mec, f.assinatura);   // D222
+    return guardar(r);
+  };
+
+  // ---------------------------------------------------------------- ferramentas do dia (FRM-ARM-03, D234)
+  // A folha do dia é um Documento FAF com uma linha por material e a pessoa que o leva (Documento_Linha.N_Mec). De manhã: entrega (LOG-05),
+  // a pessoa assina a linha (Lnn) e a fiel assina a entrega (F). Ao fim do dia: devolução, linha a linha OK / DAN / Não voltou, a pessoa
+  // assina (Dnn) e a fiel também (F). O empréstimo não mexe no stock (D212 (3)): quem tem o quê sai das linhas ainda fora.
+  N.TIPOS_FERRAMENTA = ['FJ', 'FO'];
+  N.ESTADOS_DEVOLUCAO = [['OK', 'Voltou bem'], ['DAN', 'Voltou estragado'], ['Não voltou', 'Não voltou']];
+  // D234: quem reporta a anomalia em «Reportar problema» vem das listas (App\config_app.json da BD), nunca do código (D113)
+  N.quemReporta = () => { const n = String(((S.dados || {}).config || {}).reporta_ferramentas || ''); return (n && N.nomePessoa(n)) || 'quem reporta as avarias'; };
+  N.armazens = () => Object.values(I.lote).filter(l => l.Lote_Tipo_ID === 'ARM');
+  N.ferramentasDoArmazem = function (lote) {   // as ferramentas do catálogo (com o que o sistema tem no armazém) e o resto do stock do armazém
+    const ss = N.saldos().filter(s => s.Lote_ID === lote && I.item[s.Item_ID]), noStock = new Map(ss.map(s => [s.Item_ID, s.Qtd]));
+    const ids = new Set([...Object.values(I.item).filter(i => N.TIPOS_FERRAMENTA.includes(i.Item_Tipo_ID) && (i.Ativo == null || i.Ativo === '' || N.sim(i.Ativo))).map(i => i.Item_ID),
+      ...ss.filter(s => !(I.itemTipo[I.item[s.Item_ID].Item_Tipo_ID] || {}).Rastreado_por_Batch || !N.sim(I.itemTipo[I.item[s.Item_ID].Item_Tipo_ID].Rastreado_por_Batch)).map(s => s.Item_ID)]);
+    return [...ids].map(id => ({ Item_ID: id, Nome: I.item[id].Nome, Tipo: I.item[id].Item_Tipo_ID, Qtd: noStock.get(id) || 0 }))
+      .sort((a, b) => (N.TIPOS_FERRAMENTA.includes(b.Tipo) - N.TIPOS_FERRAMENTA.includes(a.Tipo)) || a.Nome.localeCompare(b.Nome, 'pt'));
+  };
+  // Linhas ainda fora (sem estado ou «Não voltou»): das listas (o que a BD já tem) e dos registos deste aparelho, com as devoluções feitas aqui.
+  N.ferramentasFora = function () {
+    const docs = new Map();
+    (S.dados.atribuicoes_abertas || []).forEach(d => docs.set(d.Documento_GUID, Object.assign({}, d, { linhas: (d.linhas || []).map(l => Object.assign({}, l)) })));
+    N.registosVivos().forEach(r => r.tabelas.Documento.filter(d => d.Documento_Tipo_ID === 'FAF').forEach(d => {
+      if (!docs.has(d.Documento_GUID)) docs.set(d.Documento_GUID, Object.assign({}, d, { linhas: r.tabelas.Documento_Linha.filter(l => l.Documento_GUID === d.Documento_GUID).map(l => Object.assign({}, l)) }));
+    }));
+    const upd = new Map();
+    S.registos.slice().sort((a, b) => String(a.criado_em).localeCompare(String(b.criado_em))).forEach(r => (r.atualizar.Documento_Linha || []).forEach(u => upd.set(u.Linha_GUID, u)));
+    const out = [];
+    docs.forEach(d => d.linhas.forEach(l => {
+      const u = upd.get(l.Linha_GUID), est = u ? u.Estado_Devolucao : (l.Estado_Devolucao || '');
+      if (est && est !== 'Não voltou') return;
+      out.push({ doc: d, linha: l, estado: est, devolvida: N.num(u ? u.Quantidade_Recebida : l.Quantidade_Recebida) || 0 });
+    }));
+    return out.sort((a, b) => String(a.doc.Data).localeCompare(String(b.doc.Data)) || (Number(a.linha.N_Linha) - Number(b.linha.N_Linha)));
+  };
+  N.alertaEntregarFerramentas = function (f) {
+    const fora = new Set(N.ferramentasFora().map(x => `${x.linha.N_Mec}|${x.linha.Item_ID}`)), avisos = [];
+    (f.linhas || []).forEach((l, i) => {
+      const q = N.num(l.qtd);
+      if (l.Item_ID && q > 0) { const ha = N.saldo(l.Item_ID, f.armazem); if (q > ha + EPS) avisos.push(`linha ${i + 1}: o sistema só tem ${N.fmt(ha, 3)} de ${N.nomeItem(l.Item_ID)} no armazém`); }
+      if (l.Item_ID && fora.has(`${l.n_mec}|${l.Item_ID}`)) avisos.push(`linha ${i + 1}: ${N.nomePessoa(l.n_mec)} ainda tem ${N.nomeItem(l.Item_ID)} por devolver de outra folha`);
+    });
+    return avisos.length ? 'Confirmar: ' + avisos.join('; ') + '. Pode guardar-se na mesma.' : '';
+  };
+  N.entregarFerramentas = function (f) {
+    exigir(I.lote[f.armazem] && I.lote[f.armazem].Lote_Tipo_ID === 'ARM', 'Falta escolher o armazém.');
+    const linhas = (f.linhas || []).filter(l => l.Item_ID || String(l.descricao || '').trim() || N.num(l.qtd) || l.n_mec);
+    exigir(linhas.length, 'A folha não tem linhas: indicar o material, a quantidade e a pessoa.');
+    linhas.forEach((l, i) => {
+      exigir(l.Item_ID || String(l.descricao || '').trim(), `Linha ${i + 1}: falta o material.`);
+      exigir(N.num(l.qtd) > 0, `Linha ${i + 1}: falta a quantidade.`);
+      exigir(l.n_mec && I.colab[String(l.n_mec)], `Linha ${i + 1}: falta a pessoa que leva o material.`);
+    });
+    const numero = N.proximoDocumento('FAF', false);
+    const r = novoRegisto('ferramentas', `Ferramentas do dia ${numero} · ${linhas.length} linha(s) · ${f.armazem}`);
+    const d = { Documento_GUID: N.uuid(), Documento_Tipo_ID: 'FAF', Numero: numero, Data: f.data, Estado: 'Emitido', Finalidade: 'Interno', Lote_Origem_ID: f.armazem,
+      Expedido_Por: S.cfg.n_mec || '', Observacao: f.obs || '', Criado_Em: N.agora(), Criado_Por: S.cfg.n_mec || '', Dispositivo_ID: tablet() };
+    r.tabelas.Documento.push(d);
+    const ev = evento(r, { Data: f.data, Hora_Inicio: f.hora || '', Atividade_ID: 'LOG-05', Lote_ID: f.armazem, Documento_Ref: numero, Documento_GUID: d.Documento_GUID, Observacao: f.obs || '' });
+    linhas.forEach((l, i) => {
+      const it = I.item[l.Item_ID], dl = { Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: i + 1, Item_ID: l.Item_ID || '',
+        Descricao: it ? it.Nome : String(l.descricao).trim(), Batch_GUID: '', Quantidade: r3(N.num(l.qtd)), Unidade_ID: it ? it.Unidade_ID : 'un', N_Mec: String(l.n_mec) };
+      r.tabelas.Documento_Linha.push(dl);
+      assinar(r, ev, d, 'L' + pad(i + 1, 2), dl.N_Mec, l.assinatura, dl.Linha_GUID);
+    });
+    assinar(r, ev, d, 'F', S.cfg.n_mec, f.assinatura_fiel);
+    usarDocumento('FAF', numero);
+    r.codigo = numero;
+    return guardar(r);
+  };
+  N.alertaDevolverFerramentas = function (f) {
+    const fora = new Map(N.ferramentasFora().map(x => [x.linha.Linha_GUID, x])), maus = [];
+    (f.linhas || []).filter(l => l.estado).forEach(l => {
+      const x = fora.get(l.Linha_GUID); if (!x) return;
+      const q = N.num(l.qtd), falta = q != null && q < Number(x.linha.Quantidade) - EPS;
+      if (l.estado !== 'OK' || falta) maus.push(`${N.nomeItem(x.linha.Item_ID) || x.linha.Descricao} (${N.nomePessoa(x.linha.N_Mec)}): ${l.estado === 'OK' && falta ? 'faltam ' + N.fmt(Number(x.linha.Quantidade) - q, 3) : l.estado === 'DAN' ? 'estragado' : 'não voltou'}`);
+    });
+    return maus.length ? `${maus.join('; ')}. Chamar ${N.quemReporta()} para reportar em «⚠ Reportar problema».` : '';
+  };
+  N.devolverFerramentas = function (f) {
+    const fora = new Map(N.ferramentasFora().map(x => [x.linha.Linha_GUID, x]));
+    const linhas = (f.linhas || []).filter(l => l.estado);
+    exigir(linhas.length, 'Escolher o estado de pelo menos uma linha (voltou bem, voltou estragado ou não voltou).');
+    exigir(f.data && f.data <= N.hoje(), 'Falta a data.');
+    const porDoc = new Map();
+    linhas.forEach(l => {
+      const x = fora.get(l.Linha_GUID);
+      exigir(x, 'Uma das linhas já não está por devolver: atualizar as listas.');
+      exigir(N.ESTADOS_DEVOLUCAO.some(([k]) => k === l.estado), `Estado desconhecido: ${l.estado}`);
+      exigir(f.data >= String(x.doc.Data).slice(0, 10), `A devolução não pode ser antes da entrega (${String(x.doc.Data).slice(0, 10)}).`);
+      const q = l.estado === 'Não voltou' && (l.qtd === '' || l.qtd == null) ? x.devolvida : (l.qtd === '' || l.qtd == null ? Number(x.linha.Quantidade) : N.num(l.qtd));
+      exigir(q != null && q >= 0, `Falta a quantidade devolvida de ${N.nomeItem(x.linha.Item_ID) || x.linha.Descricao}.`);
+      exigir(q <= Number(x.linha.Quantidade) + EPS, `Devolvido (${q}) maior do que o entregue (${x.linha.Quantidade}) em ${N.nomeItem(x.linha.Item_ID) || x.linha.Descricao}.`);
+      if (!porDoc.has(x.doc.Documento_GUID)) porDoc.set(x.doc.Documento_GUID, []);
+      porDoc.get(x.doc.Documento_GUID).push({ l, x, q, estado: l.estado !== 'Não voltou' && q < Number(x.linha.Quantidade) - EPS ? 'Não voltou' : l.estado });   // faltam unidades: continua fora
+    });
+    const r = novoRegisto('ferramentas_dev', `Devolução de ferramentas · ${linhas.length} linha(s)`);
+    porDoc.forEach(itens => {
+      const d = itens[0].x.doc;
+      const ev = evento(r, { Data: f.data, Hora_Inicio: f.hora || '', Atividade_ID: 'LOG-05', Lote_ID: d.Lote_Origem_ID, Documento_Ref: d.Numero, Documento_GUID: d.Documento_GUID, Observacao: f.obs || '' });
+      itens.forEach(({ l, x, q, estado }) => {
+        r.atualizar.Documento_Linha.push({ Linha_GUID: x.linha.Linha_GUID, Quantidade_Recebida: r3(q), Estado_Devolucao: estado, Observacao: String(l.obs || '').trim() });
+        assinar(r, ev, d, 'D' + pad(Number(x.linha.N_Linha) || 0, 2), x.linha.N_Mec, l.assinatura, x.linha.Linha_GUID);
+      });
+      assinar(r, ev, d, 'F', S.cfg.n_mec, f.assinatura_fiel);
+      const fechadas = new Set(itens.filter(i => i.estado !== 'Não voltou').map(i => i.x.linha.Linha_GUID));
+      const aindaFora = N.ferramentasFora().filter(y => y.doc.Documento_GUID === d.Documento_GUID && !fechadas.has(y.linha.Linha_GUID));
+      if (!aindaFora.length) r.atualizar.Documento.push({ Documento_GUID: d.Documento_GUID, Estado: 'Recebido', Recebido_Por: S.cfg.n_mec || '', Recebido_Em: f.data });
+    });
     return guardar(r);
   };
 
@@ -608,7 +738,7 @@
   N.itensPara = (ativ, tipo) => Object.values(I.item).filter(i => I.perm.has(`${ativ}|${tipo}|${i.Item_Tipo_ID}`)).sort((a, b) => a.Nome.localeCompare(b.Nome, 'pt'));
   // atividades que o formulário genérico não consegue gravar como o validador exige: só pelo ecrã guiado
   // VIV-06: precisa das duas origens (D160). CAM-02 (D214): a plantação tem uma só porta, Mudas › Plantar (e a sementeira direta, Mudas › Semear no lote)
-  N.SO_ECRA_PROPRIO = { 'VIV-06': 'Enxertia', 'CAM-02': 'Mudas › Plantar' };
+  N.SO_ECRA_PROPRIO = { 'VIV-06': 'Enxertia', 'CAM-02': 'Mudas › Plantar', 'LOG-05': 'Ferramentas do dia' };   // D234
   N.atividade = function (f) {
     const a = I.ativ[f.atividade];
     exigir(a, 'Falta escolher a atividade.');

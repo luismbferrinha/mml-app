@@ -3,6 +3,7 @@
   'use strict';
   const N = window.MML, S = N.S, I = N.I;
   const $ = s => document.querySelector(s);
+  const TARA_CAIXA = '0.80';   // P104: peso de cada caixa vazia da colheita, por defeito (equipa da colheita, 2026-12-06); muda-se no ecrã
   function h(tag, attrs, ...kids) {
     const e = document.createElement(tag);
     Object.entries(attrs || {}).forEach(([k, v]) => {
@@ -180,6 +181,8 @@
   // Editar (D169): cada ecrã que grava diz quem é (marcar); ao gravar guardam-se os valores dos campos, por ordem, e quantas linhas «+» se acrescentaram.
   // Para editar reabre-se o mesmo ecrã com o mesmo argumento e repõem-se os valores pela mesma ordem (cada lista refaz as seguintes, como à mão).
   let atual = null, edicao = null, navegacoes = 0;
+  // Ecrãs que ganharam campos: um registo guardado pela app anterior repõe-se com os campos novos vazios (por defeito) no sítio certo.
+  const CAMPOS_ANTIGOS = { colheita: [9, c => [...c.slice(0, 6), { v: '' }, { v: TARA_CAIXA }, ...c.slice(6)]] };   // P104 (D232): n.º de caixas e tara
   function marcar(chave, arg) { atual = { chave, arg: arg == null ? null : arg, mais: {} }; }
   const camposEcra = () => Array.from(document.querySelectorAll('#ecra input:not(.pesq):not([type=file]), #ecra select, #ecra textarea:not(.pesq)'));   // D203: as fotografias repõem-se à parte
   const botoesMais = () => Array.from(document.querySelectorAll('#ecra button')).filter(b => /^\+/.test(b.textContent.trim()));
@@ -192,6 +195,8 @@
       campos: camposEcra().map(e => e.type === 'checkbox' ? { c: e.checked } : { v: e.value }) };
   }
   function restaurar(ui) {
+    const conv = CAMPOS_ANTIGOS[ui.chave];
+    if (conv && ui.campos.length === conv[0]) ui = Object.assign({}, ui, { campos: conv[1](ui.campos) });
     const falta = Object.assign({}, ui.mais);
     const carregarMais = () => botoesMais().forEach(b => { const k = b.textContent.trim(); while (falta[k] > 0) { falta[k]--; b.onclick(); } });
     carregarMais();
@@ -306,7 +311,7 @@
   function inicio() {
     if (!S.dados) return semDados();
     if (!S.cfg || !S.cfg.tablet) return configuracao();
-    const nProc = N.stockPara('PRO-02').length, nEmb = N.stockPara('PRO-03').length, nGuias = N.guiasAbertas().length, nEnv = N.porEnviar().length, nGuiasM = N.guiasDeMudas().length;
+    const nProc = N.stockPara('PRO-02').length, nEmb = N.stockPara('PRO-03').length, nGuias = N.guiasAbertas().length, nEnv = N.porEnviar().length, nGuiasM = N.guiasDeMudas().length, nFer = N.ferramentasFora().length;
     const fora = N.enviadosForaDaBD(), nConf = fora.espera.length;
     const tile = (ic, txt, sub, fn, cls) => h('button', { class: 'tile ' + (cls || ''), onclick: fn }, h('span', { class: 'ic' }, ic), h('span', {}, txt, h('br'), h('small', {}, sub)));
     ecra('', avisoEnviados(),
@@ -329,7 +334,8 @@
       h('h2', {}, 'Inventários'),   // melhoria 22: dois botões; por baixo, LOG-04 (contagem), VIV-03 (mudas) e CAM-08 (árvores)
       h('div', { class: 'grelha' },
         tile('🧮', 'Contagem de armazém', 'ferramentas e materiais', () => contagem('armazem')),
-        tile('🌱', 'Inventário biológico', 'sementes, mudas e árvores', inventarioBio)),
+        tile('🌱', 'Inventário biológico', 'sementes, mudas e árvores', inventarioBio),
+        tile('🧰', 'Ferramentas do dia', nFer ? `${nFer} por devolver` : 'entregar e receber (FRM-ARM-03)', ferramentas, nFer ? 'aviso' : '')),   // D234
       h('h2', {}, 'Transporte e combustível'),
       h('div', { class: 'grelha' },
         tile('🚚', 'Guia de transporte', 'expedir mudas, cacau, materiais', guia),
@@ -388,8 +394,17 @@
     marcar('colheita');
     const esp = N.especiesComFruto();
     const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(N.locaisColheita()), esp: sel(esp.map(e => [e.Especie_ID, e.Nome, e.rota ? 'Produtos principais' : 'Outros frutos'])),
-      vari: sel([], null, 'Escolher…'), q: inp('number'), peso: inp('number'), arv: inp('number', '', { step: '1' }), ordem: inp('number', '', { step: '1', readonly: true, tabindex: '-1' }), obs: h('textarea', {}) };
-    const cxVar = campo('Tipo (variedade)', c.vari, 'uma colheita = um só tipo'), rotQ = h('label', {}), cxPeso = campo('Peso dos frutos inteiros (kg)', c.peso, 'se foi pesado');
+      vari: sel([], null, 'Escolher…'), q: inp('number'), peso: inp('number'), ncx: inp('number', '', { step: '1', min: '0' }), tara: inp('number', TARA_CAIXA, { step: '0.01', min: '0' }),
+      arv: inp('number', '', { step: '1' }), ordem: inp('number', '', { step: '1', readonly: true, tabindex: '-1' }), obs: h('textarea', {}) };
+    // P104 (D232): pesa-se com as caixas; a app mostra a conta e grava o pesado, as caixas e o líquido
+    const conta = h('div', { class: 'mut' });
+    const fazerConta = () => { const b = N.num(c.peso.value), n = N.num(c.ncx.value) || 0, t = N.num(c.tara.value) || 0;
+      conta.textContent = b == null ? 'Peso dos frutos = peso pesado − n.º de caixas × peso de cada caixa.'
+        : b - n * t <= 0 ? `⚠ As caixas (${n} × ${N.fmt(t, 2)} kg) pesam o mesmo ou mais do que o peso pesado: conferir os números.`
+        : `Peso dos frutos = ${N.fmt(b - n * t, 2)} kg` + (n ? ` (${N.fmt(b, 2)} − ${n} × ${N.fmt(t, 2)})` : ' (sem caixas)'); };
+    c.peso.oninput = c.ncx.oninput = c.tara.oninput = fazerConta;
+    const cxVar = campo('Tipo (variedade)', c.vari, 'uma colheita = um só tipo'), rotQ = h('label', {}), cxPeso = campo('Peso pesado (kg)', c.peso, 'com as caixas, se foi pesado');
+    const cxCaixas = h('div', {}, h('div', { class: 'dois' }, campo('N.º de caixas na balança', c.ncx, '0 ou vazio se não se usaram'), campo('Peso de cada caixa (kg)', c.tara, 'caixa vazia')), conta);
     const cod = h('div', { class: 'codigo' }, '—');
     function atualizar() {
       const e = esp.find(x => x.Especie_ID === c.esp.value), it = e && I.item[e.Item_ID];
@@ -397,7 +412,7 @@
       if (c.vari.dataset.esp !== c.esp.value) { c.vari.replaceChildren(h('option', { value: '' }, 'Escolher…'), ...vs.map(v => h('option', { value: v.Variedade_ID }, v.Nome_Oficial))); c.vari.dataset.esp = c.esp.value; }
       cxVar.hidden = !vs.length;
       rotQ.textContent = it ? (it.Unidade_ID === 'kg' ? 'Peso colhido (kg)' : `Quantidade colhida (${it.Nome.toLowerCase()}, ${it.Unidade_ID})`) : 'Quantidade';
-      cxPeso.hidden = !it || it.Unidade_ID === 'kg';
+      cxPeso.hidden = cxCaixas.hidden = !it || it.Unidade_ID === 'kg';
       // D200: com n.º do tipo (cacau, banana) o código acaba no tipo; sem ele, no n.º de ordem (fixo só ao editar: mantém o n.º do registo antigo)
       const tc = N.tipoColheita(c.esp.value, c.vari.value);   // D205: sem variedades, o n.º da espécie (maracujá 501)
       if (!c.ordem.dataset.fixo) c.ordem.value = c.lote.value && !tc ? N.proximaColheitaLivre(c.data.value, c.lote.value) : '';
@@ -409,11 +424,11 @@
     c.ordem.oninput = atualizar;
     ecra('Colheita',
       h('div', { class: 'dois' }, campo('Data', c.data), campo('Produto', c.esp)), campo('Lote (talhão)', c.lote, 'uma colheita = um só lote'), cxVar,
-      h('div', { class: 'dois' }, h('div', {}, rotQ, c.q), cxPeso), campo('N.º de árvores colhidas', c.arv, 'opcional'), h('div', { hidden: true }, c.ordem),   // melhoria 3: o n.º de ordem já está no código; fica escondido (a edição mantém-no)
+      h('div', { class: 'dois' }, h('div', {}, rotQ, c.q), cxPeso), cxCaixas, campo('N.º de árvores colhidas', c.arv, 'opcional'), h('div', { hidden: true }, c.ordem),   // melhoria 3: o n.º de ordem já está no código; fica escondido (a edição mantém-no)
       campo('Observações', c.obs), h('label', {}, 'Código desta colheita'), cod,
       btn('Guardar colheita', () => registar(() => N.colheita({ data: c.data.value, lote: c.lote.value, especie: c.esp.value, variedade: c.vari.value, quantidade: c.q.value,
-        peso_kg: c.peso.value, n_arvores: c.arv.value, ordem: c.ordem.value, obs: c.obs.value }), colheita)));
-    atualizar();
+        peso_bruto: c.peso.value, n_caixas: c.ncx.value, tara_caixa: c.tara.value, n_arvores: c.arv.value, ordem: c.ordem.value, obs: c.obs.value }), colheita)));
+    atualizar(); fazerConta();
   }
 
   // ------------------------------------------------------------ processamento
@@ -624,8 +639,30 @@
   function receber() {
     const lista = N.guiasAbertas();
     if (!lista.length) return ecra('Receber guia', h('div', { class: 'info' }, 'Não há guias por receber. Se a guia foi feita noutro aparelho, atualizar primeiro os dados (Configuração).'));
-    ecra('Receber guia', lista.map(d => h('div', { class: 'cartao', onclick: () => receberUma(d), style: 'cursor:pointer' }, h('div', { class: 't' }, d.Numero), h('div', { class: 's' },
+    ecra('Receber guia', podeLerQR() ? btn('📷 Ler o QR da guia', () => lerQR(txt => {
+      const d = N.guiaDoQR(txt);
+      if (d) return receberUma(d);
+      aviso(`A guia do QR (${String(txt).split('|')[0]}) não está por receber neste aparelho. Se foi feita noutro aparelho, atualizar primeiro os dados.`); receber();
+    }, receber)) : null, ...lista.map(d => h('div', { class: 'cartao', onclick: () => receberUma(d), style: 'cursor:pointer' }, h('div', { class: 't' }, d.Numero), h('div', { class: 's' },
       `${String(d.Data).slice(0, 10)} · ${N.nomeLote(d.Lote_Origem_ID)} → ${N.nomeLote(d.Lote_Destino_ID)} · ${(d.linhas || []).length} linhas`))));
+  }
+  // P95 (D232): ler um QR com a câmara, dentro da app e sem bibliotecas de fora (BarcodeDetector do browser: Chrome/Edge no Android).
+  // Num aparelho sem leitor o botão não aparece e escolhe-se a guia na lista, como antes.
+  const podeLerQR = () => typeof window.BarcodeDetector === 'function' && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  function lerQR(aoLer, voltar) {
+    const video = h('video', { playsinline: '', muted: '', autoplay: '', style: 'width:100%;max-height:60vh;background:#000;border-radius:8px' });
+    let parado = false, fluxo = null;
+    const parar = () => { parado = true; if (fluxo) fluxo.getTracks().forEach(t => t.stop()); };
+    ecra('Ler o QR da guia', h('div', { class: 'mut' }, 'Apontar a câmara ao QR da guia (no canto de cima da folha).'), video, btn('Cancelar', () => { parar(); voltar(); }, 'sec'));
+    const det = new window.BarcodeDetector({ formats: ['qr_code'] });
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }).then(s => { fluxo = s; video.srcObject = s; return video.play(); }).then(() => {
+      const ciclo = () => {
+        if (parado) return;
+        if (!document.body.contains(video)) return parar();   // saiu do ecrã por outro caminho: desliga a câmara
+        det.detect(video).then(r => { if (r.length && !parado) { parar(); aoLer(r[0].rawValue); } else setTimeout(ciclo, 250); }).catch(() => setTimeout(ciclo, 500));
+      };
+      ciclo();
+    }).catch(e => { parar(); aviso('Não foi possível abrir a câmara: ' + (e && e.message || e)); voltar(); });
   }
   function receberUma(d) {
     marcar('receberUma', d.Documento_GUID);
@@ -636,6 +673,73 @@
       campo('Observações', obs, 'faltas, danos'), asR.el,
       btn('Confirmar receção', () => registar(() => N.receberGuia({ documento: d.Documento_GUID, data: data.value, hora_chegada: hora.value, obs: obs.value, assinatura: asR.valor(),
         recebido: Object.fromEntries(Object.entries(qs).map(([k, e]) => [k, e.value])) }))));
+  }
+
+  // ------------------------------------------------------------ ferramentas do dia (FRM-ARM-03, D234)
+  // Entregar (manhã): uma linha por material com a pessoa que o leva e a assinatura dela; a fiel assina a entrega.
+  // Devolver (fim do dia): cada linha fica OK, estragado ou não voltou; quem devolve assina e a fiel assina a receção.
+  // Quem tem o quê: o que ainda está fora. O empréstimo não mexe no stock (D212 (3)).
+  function ferramentas(aba) {
+    aba = typeof aba === 'string' ? aba : 'e';
+    marcar('ferramentas', aba);
+    const nFora = N.ferramentasFora().length;
+    const tabs = h('div', { class: 'tabs' }, [['e', '🧰 Entregar'], ['d', '↩️ Devolver' + (nFora ? ` (${nFora})` : '')], ['q', '👥 Quem tem o quê']]
+      .map(([k, t]) => h('button', { class: aba === k ? 'on' : '', onclick: () => ferramentas(k) }, t)));
+    const data = inp('date', N.hoje(), { max: N.hoje() }), hora = inp('time'), obs = h('textarea', {}), asF = quadroAssinatura('Assinatura da fiel de armazém');
+    const ajudaReporta = `Material estragado ou que não voltou: chamar ${N.quemReporta()} para o reportar em «⚠ Reportar problema».`;
+    if (aba === 'e') {
+      const minha = (S.cfg || {}).fazenda, arms = N.armazens();
+      const arm = selLote(['ARM'], (arms.find(l => l.Fazenda_ID === minha) || arms.find(l => l.Lote_ID === 'ARM-002') || {}).Lote_ID || null);
+      const caixa = h('div', {}), linhas = [];
+      const opcoes = () => N.ferramentasDoArmazem(arm.value).map(i => [i.Item_ID, `${i.Nome}${i.Qtd ? ` · há ${N.fmt(i.Qtd, 3)}` : ''}`, N.TIPOS_FERRAMENTA.includes(i.Tipo) ? ((I.itemTipo[i.Tipo] || {}).Nome || 'Ferramentas') : 'Outro material do armazém']);
+      function maisLinha() {
+        const l = { item: sel(opcoes(), null, 'Escolher…'), desc: inp('text', '', { placeholder: 'o que é (fora do catálogo)' }), q: inp('number', 1), p: selPessoa(null, 'Quem leva…'),
+          as: quadroAssinatura('Assinatura de quem leva') };
+        l.item.append(h('option', { value: '__outro' }, 'Outro (escrever)'));
+        const cxDesc = campo('Material fora do catálogo', l.desc); cxDesc.hidden = true;
+        l.item.onchange = () => { cxDesc.hidden = l.item.value !== '__outro'; };
+        linhas.push(l);
+        caixa.append(h('div', { class: 'cartao' }, h('div', { class: 't' }, `Linha ${linhas.length}`), campo('Material', l.item), cxDesc,
+          h('div', { class: 'dois' }, campo('Quantidade', l.q), campo('Pessoa', l.p)), l.as.el));
+        ligarPesquisas();
+      }
+      arm.onchange = () => linhas.forEach(l => { const v = l.item.value; l.item.replaceChildren(...sel(opcoes(), null, 'Escolher…').childNodes, h('option', { value: '__outro' }, 'Outro (escrever)')); l.item.value = v; });
+      const dados = () => ({ data: data.value, hora: hora.value, armazem: arm.value, obs: obs.value, assinatura_fiel: asF.valor(),
+        linhas: linhas.map(l => ({ Item_ID: l.item.value === '__outro' ? '' : l.item.value, descricao: l.item.value === '__outro' ? l.desc.value : '', qtd: l.q.value, n_mec: l.p.value, assinatura: l.as.valor() })) });
+      maisLinha();
+      ecra('Ferramentas do dia', tabs, h('div', { class: 'info' }, 'Folha do dia (FRM-ARM-03): uma linha por material, com a pessoa que o leva. A pessoa assina na linha; a fiel assina no fim. Não mexe no stock.'),
+        h('div', { class: 'dois' }, campo('Data', data), campo('Hora', hora)), campo('Armazém', arm),
+        h('h2', {}, 'O que sai e quem leva'), caixa, h('button', { class: 'btn sec peq', type: 'button', onclick: maisLinha }, '+ outra linha'),
+        campo('Observações', obs), asF.el,
+        btn('Guardar entrega', () => registarComAlerta(() => N.alertaEntregarFerramentas(dados()), obs, () => N.entregarFerramentas(dados()), () => ferramentas('e'))));
+      return;
+    }
+    const fora = N.ferramentasFora();
+    if (aba === 'q') {
+      const porPessoa = {};
+      fora.forEach(x => (porPessoa[x.linha.N_Mec] = porPessoa[x.linha.N_Mec] || []).push(x));
+      return ecra('Ferramentas do dia', tabs, fora.length ? h('div', { class: 'mut' }, `${fora.length} linha(s) por devolver. ${ajudaReporta}`) : h('div', { class: 'info' }, 'Está tudo devolvido.'),
+        Object.keys(porPessoa).sort((a, b) => N.nomePessoa(a).localeCompare(N.nomePessoa(b), 'pt')).map(n => h('div', { class: 'cartao' },
+          h('div', { class: 't' }, `${N.nomePessoa(n)} (${n})`),
+          porPessoa[n].map(x => h('div', { class: 's', style: x.estado ? 'color:var(--err)' : '' },
+            `${N.fmt(Number(x.linha.Quantidade) - x.devolvida, 3)} × ${x.linha.Descricao || N.nomeItem(x.linha.Item_ID)} · desde ${String(x.doc.Data).slice(0, 10)} · ${x.doc.Numero}${x.estado ? ' · NÃO VOLTOU' : ''}`)))));
+    }
+    if (!fora.length) return ecra('Ferramentas do dia', tabs, h('div', { class: 'info' }, 'Não há ferramentas por devolver. Se a entrega foi feita noutro aparelho, atualizar primeiro as listas.'));
+    const ls = fora.map(x => {
+      const ent = Number(x.linha.Quantidade), est = sel(N.ESTADOS_DEVOLUCAO, null, '— ainda não'), q = inp('number', ent > 1 ? ent : ''), o = inp('text', '', { placeholder: 'observação (opcional)' }),
+        as = quadroAssinatura('Assinatura de quem devolve');
+      const cxQ = campo('Quantas voltaram', q, `entregues: ${N.fmt(ent, 3)}${x.devolvida ? `; já voltaram ${N.fmt(x.devolvida, 3)}` : ''}`); cxQ.hidden = !(ent > 1);
+      return { x, est, q, o, as, el: h('div', { class: 'cartao' }, h('div', { class: 't' }, `${x.linha.Descricao || N.nomeItem(x.linha.Item_ID)} · ${N.fmt(ent, 3)}`),
+        h('div', { class: 's', style: x.estado ? 'color:var(--err)' : '' }, `${N.nomePessoa(x.linha.N_Mec)} (${x.linha.N_Mec}) · ${x.doc.Numero} de ${String(x.doc.Data).slice(0, 10)}${x.estado ? ' · estava como NÃO VOLTOU' : ''}`),
+        h('div', { class: 'dois' }, campo('Como voltou', est), cxQ), o, as.el) };
+    });
+    const dados = () => ({ data: data.value, hora: hora.value, obs: obs.value, assinatura_fiel: asF.valor(),
+      linhas: ls.map(l => ({ Linha_GUID: l.x.linha.Linha_GUID, estado: l.est.value, qtd: l.q.value, obs: l.o.value, assinatura: l.as.valor() })) });
+    ecra('Ferramentas do dia', tabs, h('div', { class: 'info' }, 'Escolher como voltou cada linha. As linhas sem estado ficam por devolver. ' + ajudaReporta),
+      h('div', { class: 'dois' }, campo('Data', data), campo('Hora', hora)),
+      h('button', { class: 'btn sec peq', type: 'button', onclick: () => ls.forEach(l => { if (!l.est.value) l.est.value = 'OK'; }) }, 'Marcar as outras como «Voltou bem»'),
+      ls.map(l => l.el), campo('Observações', obs), asF.el,
+      btn('Guardar devolução', () => registarComAlerta(() => N.alertaDevolverFerramentas(dados()), obs, () => N.devolverFerramentas(dados()), () => ferramentas('q'))));
   }
 
   // ------------------------------------------------------------ combustível
@@ -1277,7 +1381,7 @@
   // Editar (D169): reabre o mesmo ecrã com os valores gravados; ao gravar, o novo substitui o antigo; ao sair sem gravar, o antigo volta.
   const ABRIR = {
     entradaCofre: () => entradaCofre(), sementesArvore: () => sementesArvore(), semearEstufa: () => semearEstufa(), semearLote: () => semearLote(), plantar: () => plantar(), morreram: () => morreram(),   // D214
-    colheita: () => colheita(), guia: a => guia(a), combustivel: a => combustivel(a), garfos: () => garfos(), enxertia: () => enxertia(), mudasInv: () => mudasInv(),
+    colheita: () => colheita(), guia: a => guia(a), combustivel: a => combustivel(a), ferramentas: a => ferramentas(a), garfos: () => garfos(), enxertia: () => enxertia(), mudasInv: () => mudasInv(),
     contagem: a => contagem(a), atividade: () => atividade(), substrato: () => substrato(), tubos: () => tubos(), sementeira: () => sementeira(), biofertilizante: () => biofertilizante(),
     etapa: a => { const s = N.stockPara('PRO-02').find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O lote de produção já não está à espera desta etapa.'); etapa(s); },
     embalar: a => { const s = N.paraEmbalar(true).find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O produto já não está por embalar.'); embalar(s); },
@@ -1367,7 +1471,7 @@
       S.cfg = { tablet: 'T01', n_mec: String(S.dados.tabelas.Colaborador[0].N_Mec), fazenda: '' };
       const res = [];
       for (const [nome, fn] of [['inicio', inicio], ['colheita', colheita], ['processamento', processamento], ['embalagem', embalagem], ['guia', guia], ['receber', receber],
-        ['combustivel-a', () => combustivel('a')], ['combustivel-e', () => combustivel('e')], ['combustivel-c', () => combustivel('c')], ['atividade', atividade], ['biopot', biopot], ['substrato', substrato], ['tubos', tubos], ['sementeira', sementeira], ['enxertia', enxertia], ['garfos', garfos], ['inventario-mudas', mudasInv], ['contagem', contagem], ['contagem-armazem', () => contagem('armazem')], ['contagem-sementes', () => contagem('sementes')], ['contagem-mudas', () => contagem('mudas')], ['inventario-bio', inventarioBio], ['cam08', () => atividade('CAM-08')], ['biofertilizante', biofertilizante], ['stock', stock],
+        ['combustivel-a', () => combustivel('a')], ['combustivel-e', () => combustivel('e')], ['combustivel-c', () => combustivel('c')], ['ferramentas-e', () => ferramentas('e')], ['ferramentas-d', () => ferramentas('d')], ['ferramentas-q', () => ferramentas('q')], ['atividade', atividade], ['biopot', biopot], ['substrato', substrato], ['tubos', tubos], ['sementeira', sementeira], ['enxertia', enxertia], ['garfos', garfos], ['inventario-mudas', mudasInv], ['contagem', contagem], ['contagem-armazem', () => contagem('armazem')], ['contagem-sementes', () => contagem('sementes')], ['contagem-mudas', () => contagem('mudas')], ['inventario-bio', inventarioBio], ['cam08', () => atividade('CAM-08')], ['biofertilizante', biofertilizante], ['stock', stock],
         ['mudas', mudas], ['entrada-cofre', entradaCofre], ['sementes-arvore', sementesArvore], ['atividade-cam08', () => atividade('CAM-08')], ['atividade-bio02', () => atividade('BIO-02')], ['semear', semear], ['semear-estufa', semearEstufa], ['semear-lote', semearLote], ['carregar', () => guia('mudas')], ['plantar', plantar], ['morreram', morreram],   // D214
         ['registos', registos], ['configuracao', configuracao]]) {
         try { fn(); res.push(`${nome}:${/\[object /.test($('#ecra').textContent) ? 'ERRO [object] no ecrã' : $('#ecra').children.length}`); } catch (e) { res.push(`${nome}:ERRO ${e.message}`); }
