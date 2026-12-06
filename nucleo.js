@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-05a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-06a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -221,7 +221,7 @@
   // ---------------------------------------------------------------- construção das linhas
   function novoRegisto(tipo, resumo) {
     return { id: N.uuid(), tipo, criado_em: N.agora(), resumo, enviado: false, esquema: S.dados.esquema, app: N.VERSAO_APP,
-      tabelas: { Evento: [], Movimento: [], Batch: [], Medicao: [], Evento_Equipamento: [], Ocorrencia: [], Equipamento_Estado: [], Arvore_Estado: [], Evento_Colaborador: [], Evento_Foto: [], Documento: [], Documento_Linha: [] },
+      tabelas: { Evento: [], Movimento: [], Batch: [], Medicao: [], Evento_Equipamento: [], Ocorrencia: [], Equipamento_Estado: [], Arvore_Estado: [], Evento_Colaborador: [], Evento_Foto: [], Documento_Assinatura: [], Documento: [], Documento_Linha: [] },
       atualizar: { Documento: [], Documento_Linha: [] } };
   }
   function evento(r, f) {
@@ -267,6 +267,19 @@
       Valor: valor }, extra || {}));
   }
   function guardar(r) { S.registos.push(r); return r; }
+  // D222 (S10): assinaturas nas guias internas, com o dedo no ecrã (E = quem faz a guia, M = motorista, R = quem recebe). Opcionais (D192).
+  // A imagem (JPEG) viaja no registo como as fotografias (r.fotos); o importador grava-a em MML_DB\Assinaturas.
+  N.PAPEIS_ASSINATURA = { E: 'Expedido', M: 'Motorista', R: 'Recebido' };
+  function assinar(r, ev, d, letra, nmec, dados) {
+    const x = String(dados || '').replace(/^data:image\/jpeg;base64,/, '');
+    if (!x) return;
+    exigir(x.startsWith('/9j/') && x.length <= N.MAX_FOTO_B64 && /^[A-Za-z0-9+/]+=*$/.test(x), 'A assinatura não ficou bem guardada: limpar e assinar outra vez.');
+    const fic = `Assinaturas/${ev.Data.slice(0, 4)}/${ev.Data.slice(5, 7)}/${ev.Evento_Codigo}_${letra}.jpg`;
+    r.tabelas.Documento_Assinatura.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Documento_GUID: d.Documento_GUID, Papel: N.PAPEIS_ASSINATURA[letra], N_Mec: nmec || '', Ficheiro: fic });
+    (r.fotos = r.fotos || []).push({ ficheiro: fic, dados: x });
+  }
+  N.assinaturaDe = (r, papel) => { const l = ((r.tabelas || {}).Documento_Assinatura || []).find(a => a.Papel === papel), f = l && (r.fotos || []).find(x => x.ficheiro === l.Ficheiro);
+    return f && f.dados ? 'data:image/jpeg;base64,' + f.dados : ''; };
 
   // ---------------------------------------------------------------- produtos: colheita -> processamento -> embalagem
   N.especiesComFruto = function () {
@@ -486,6 +499,7 @@
     });
     livres.forEach(l => r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: ++n, Item_ID: '', Descricao: String(l.descricao).trim(),
       Batch_GUID: '', Quantidade: l.qtd, Unidade_ID: l.unidade || '', Peso_kg: N.num(l.peso_kg) || '' }));
+    if (interno) { assinar(r, ev, d, 'E', S.cfg.n_mec, (f.assinaturas || {}).E); assinar(r, ev, d, 'M', f.motorista, (f.assinaturas || {}).M); }
     usarDocumento('GT', numero);
     r.codigo = numero;
     return guardar(r);
@@ -519,6 +533,7 @@
       }
     });
     r.atualizar.Documento.push({ Documento_GUID: d.Documento_GUID, Estado: 'Recebido', Recebido_Por: S.cfg.n_mec || '', Recebido_Em: f.data, Hora_Chegada: f.hora_chegada || '' });
+    assinar(r, ev, d, 'R', S.cfg.n_mec, f.assinatura);   // D222
     return guardar(r);
   };
 
@@ -792,7 +807,7 @@
   // ---------------------------------------------------------------- mudas (D214, S4 da D212): cofre → semear → carregar → plantar; contar e morreram
   // Tudo o que se semeia ou planta entra primeiro no cofre de sementes (CFS), também os rizomas das ações sociais (Luís, 2026-12-05).
   // Entrada no cofre (LOG-01): compra (COMPRA, com guia ou fatura) ou oferta / ação social (RECECAO, documento opcional); cada entrada é um lote (Batch)
-  // com a origem no Fornecedor (N23). A entrada das sementes das nossas árvores (laboratório) fica para a S9.
+  // com a origem no Fornecedor (N23). As sementes das nossas árvores entram por N.sementesArvore (S9).
   N.ORIGENS_COFRE = ['Compra', 'Oferta', 'Ação social'];
   N.entradaCofre = function (f) {
     const it = I.item[f.item], q = N.num(f.qtd), quem = String(f.fornecedor || '').trim(), compra = f.origem === 'Compra';
@@ -819,6 +834,41 @@
     mov(r, ev, compra ? 'COMPRA' : 'RECECAO', it.Item_ID, f.lote, q, { Batch_GUID: b.Batch_GUID });
     if (d) r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: 1, Item_ID: it.Item_ID, Descricao: it.Nome, Batch_GUID: b.Batch_GUID,
       Quantidade: q, Unidade_ID: it.Unidade_ID, Quantidade_Recebida: q });
+    r.codigo = b.Batch_Codigo;
+    return guardar(r);
+  };
+  // Sementes das nossas árvores (S9, D221; D215 (5)): os frutos de 1 árvore-mãe = 1 lote de sementes (Batch, Arvore_Origem_ID). No laboratório regista-se
+  // cada fruto (Medicao FRU_N_SEMENTES com Amostra_N = n.º do fruto e, se pesado, FRU_PESO) e as sementes entram no cofre (VIV-04, PRODUCAO). As sementes
+  // que não servem (rejeitadas) são PERDA no mesmo registo; a quantidade no cofre = soma das sementes − rejeitadas.
+  N.COFRE_SEMENTES = 'CFS-002';   // Cofre de Sementes Tchiela (D215 (5))
+  N.sementesDaArvore = function (arvore) {   // sementes da espécie da árvore (ex.: cacau → SEM-005)
+    const a = I.arvore[arvore], esp = a && a.Especie_ID;
+    return Object.values(I.item).filter(i => i.Item_Tipo_ID === 'SEM' && esp && i.Especie_ID === esp && N.sim(i.Ativo == null ? 'S' : i.Ativo));
+  };
+  N.sementesArvore = function (f) {
+    const a = I.arvore[f.arvore];
+    exigir(a, 'Falta escolher a árvore-mãe.');
+    const it = I.item[f.item] || (N.sementesDaArvore(f.arvore).length === 1 ? N.sementesDaArvore(f.arvore)[0] : null);
+    exigir(it && it.Item_Tipo_ID === 'SEM', 'Falta escolher as sementes (não há sementes da espécie desta árvore na biblioteca).');
+    exigir(I.lote[f.lote] && I.lote[f.lote].Lote_Tipo_ID === 'CFS', 'As sementes entram num cofre de sementes.');
+    const frutos = (f.frutos || []).map((x, i) => ({ n: i + 1, sem: N.num(x.sementes), peso: N.num(x.peso) })).filter(x => x.sem != null || x.peso != null);
+    exigir(frutos.length, 'Falta pelo menos um fruto com o n.º de sementes.');
+    frutos.forEach(x => exigir(x.sem != null && x.sem >= 0 && Number.isInteger(x.sem), `Fruto ${x.n}: falta o n.º de sementes (número inteiro).`));
+    const total = frutos.reduce((s, x) => s + x.sem, 0), rej = N.num(f.rejeitadas) || 0;
+    exigir(rej >= 0 && rej <= total, 'As sementes rejeitadas não podem ser mais do que as contadas.');
+    exigir(total - rej > 0, 'Não fica nenhuma semente para o cofre.');
+    const cod = String(f.etiqueta_lab || '').trim();
+    exigir(!cod || !Object.values(N.batches()).some(b => b.Codigo_Externo === cod), `O código ${cod} já foi usado noutro lote de sementes.`);
+    const r = novoRegisto('sementes_arvore', `Sementes da árvore ${a.Arvore_ID}${a.Codigo_Etiqueta ? ' (' + a.Codigo_Etiqueta + ')' : ''} · ${frutos.length} fruto(s) · ${N.fmt(total - rej)} sementes para o cofre`);
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'VIV-04', Lote_ID: f.lote, Quantidade_Executada: total - rej, Unidade_ID: it.Unidade_ID,
+      Documento_Ref: cod, Observacao: [`Árvore-mãe ${a.Arvore_ID} (${a.Lote_ID})`, f.colheita ? `colhida a ${f.colheita}` : '', f.obs].filter(Boolean).join('. ') });
+    const b = batch(r, ev, { Item_ID: it.Item_ID, Lote_Origem_ID: a.Lote_ID || '', Arvore_Origem_ID: a.Arvore_ID, Codigo_Externo: cod });
+    mov(r, ev, 'PRODUCAO', it.Item_ID, f.lote, total, { Batch_GUID: b.Batch_GUID });
+    if (rej > 0) mov(r, ev, 'PERDA', it.Item_ID, f.lote, -rej, { Batch_GUID: b.Batch_GUID, Observacao: 'Rejeitadas no laboratório' }, true);
+    frutos.forEach(x => {
+      med(r, ev, 'FRU_N_SEMENTES', x.sem, { Batch_GUID: b.Batch_GUID, Arvore_ID: a.Arvore_ID, Amostra_N: x.n });
+      if (x.peso > 0) med(r, ev, 'FRU_PESO', x.peso, { Batch_GUID: b.Batch_GUID, Arvore_ID: a.Arvore_ID, Amostra_N: x.n });
+    });
     r.codigo = b.Batch_Codigo;
     return guardar(r);
   };
@@ -927,11 +977,20 @@
     return rs.length;
   };
   N.nomeExportacao = () => `MML_registos_${tablet()}_${N.agora().replace(/[-:]/g, '').replace('T', '_')}.json`;
+// S3b (D218): envio automático por um fluxo Power Automate. O endereço (secreto) escreve-se em cada aparelho na Configuração, nunca no código.
+// O fluxo só aceita nomes MML_registos_*.json e grava o ficheiro na pasta Enviar; a confirmação continua a vir das listas (D195).
+N.enderecoEnvioValido = u => /^https:\/\/[^\s?#]+\?\S+$/.test(String(u || '').trim());
+N.urlEnvio = (base, nome) => {
+  const u = String(base || '').trim();
+  if (!N.enderecoEnvioValido(u)) throw new Error('O endereço do envio automático não é válido (começa por https:// e tem «?»).');
+  if (!/^MML_registos_[A-Za-z0-9_]+\.json$/.test(nome)) throw new Error('Nome de ficheiro inesperado: ' + nome);
+  return u + '&nome=' + encodeURIComponent(nome);
+};
   N.marcarEnviados = (ids, pacote) => { const s = new Set(ids), quando = N.agora(); S.registos.forEach(r => { if (s.has(r.id)) { r.enviado = quando; r.pacote = pacote || ''; } }); };
   // registos deste aparelho que usam os lotes de produção ou os documentos criados por outro (D169: a recusa diz qual)
   const NOME_TIPO = { colheita: 'Colheita', processamento: 'Processamento', embalagem: 'Embalagem', guia: 'Guia de transporte', rececao: 'Receção de guia', abastecimento: 'Abastecimento',
     combustivel: 'Entrada de combustível', conferencia: 'Conferência de combustível', atividade: 'Atividade', garfos: 'Garfos recebidos', enxertia: 'Enxertia',
-    inventario_mudas: 'Inventário de mudas', contagem: 'Contagem de stock', entrada_cofre: 'Entrada no cofre' };
+    inventario_mudas: 'Inventário de mudas', contagem: 'Contagem de stock', entrada_cofre: 'Entrada no cofre', sementes_arvore: 'Sementes das nossas árvores' };
   N.nomeTipoRegisto = t => NOME_TIPO[t] || t;
   N.codigoRegisto = r => r.codigo || (r.codigos || [])[0] || ((r.tabelas.Evento[0] || {}).Evento_Codigo) || '';
   N.descreverRegisto = r => `${N.nomeTipoRegisto(r.tipo)} ${N.codigoRegisto(r)} de ${((r.tabelas.Evento[0] || {}).Data || r.criado_em.slice(0, 10))}, gravado a ${r.criado_em.replace('T', ' às ').slice(0, 19)}`;
@@ -963,6 +1022,100 @@
     return { registo: S.registos.splice(i, 1)[0], posicao: i };
   };
   N.repor = function (ret) { if (ret && !S.registos.includes(ret.registo)) S.registos.splice(Math.min(ret.posicao, S.registos.length), 0, ret.registo); };
+
+  // ---------------------------------------------------------------- QR (2026-12-06): a guia impressa leva o n.º da guia em QR, como o PDF
+  // do escritório (D221: só o código). Codificador mínimo da norma ISO/IEC 18004: modo byte, correção M, versões 1 a 10 (até 213 bytes).
+  // O teste (test_app.py) compara a matriz, módulo a módulo, com a da biblioteca segno do escritório.
+  const QR_BLOCOS = [null, [10, [[1, 16]]], [16, [[1, 28]]], [26, [[1, 44]]], [18, [[2, 32]]], [24, [[2, 43]]], [16, [[4, 27]]], [18, [[4, 31]]],
+    [22, [[2, 38], [2, 39]]], [22, [[3, 36], [2, 37]]], [26, [[4, 43], [1, 44]]]];   // [EC por bloco, [[n.º de blocos, dados por bloco]]]
+  const QR_ALINH = [null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50]];
+  const GF_EXP = new Array(512), GF_LOG = new Array(256);
+  (function () { let x = 1; for (let i = 0; i < 255; i++) { GF_EXP[i] = x; GF_LOG[x] = i; x <<= 1; if (x & 256) x ^= 0x11D; } for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255]; })();
+  const gfMul = (a, b) => (a && b ? GF_EXP[GF_LOG[a] + GF_LOG[b]] : 0);
+  function rsResto(dados, n) {
+    let g = [1];
+    for (let i = 0; i < n; i++) { const r = new Array(g.length + 1).fill(0); g.forEach((c, j) => { r[j] ^= c; r[j + 1] ^= gfMul(c, GF_EXP[i]); }); g = r; }
+    const res = new Array(n).fill(0);
+    dados.forEach(b => { const f = b ^ res.shift(); res.push(0); for (let j = 0; j < n; j++) res[j] ^= gfMul(g[j + 1], f); });
+    return res;
+  }
+  const qrMascara = (m, r, c) => [(r + c) % 2, r % 2, c % 3, (r + c) % 3, (Math.floor(r / 2) + Math.floor(c / 3)) % 2, (r * c) % 2 + (r * c) % 3,
+    ((r * c) % 2 + (r * c) % 3) % 2, ((r + c) % 2 + (r * c) % 3) % 2][m] === 0;
+  function qrPenalidade(M) {
+    const n = M.length; let p = 0, escuros = 0;
+    const linhas = [...M.map(l => l.slice()), ...M.map((_, c) => M.map(l => l[c]))];
+    for (const l of linhas) {
+      let k = 1;
+      for (let i = 1; i <= n; i++) { if (i < n && l[i] === l[i - 1]) k++; else { if (k >= 5) p += k - 2; k = 1; } }
+      const s = l.map(v => (v ? 1 : 0)).join('');
+      for (let i = 0; i + 11 <= n; i++) { const t = s.substr(i, 11); if (t === '10111010000' || t === '00001011101') p += 40; }
+    }
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+      if (M[r][c]) escuros++;
+      if (r < n - 1 && c < n - 1 && M[r][c] === M[r][c + 1] && M[r][c] === M[r + 1][c] && M[r][c] === M[r + 1][c + 1]) p += 3;
+    }
+    return p + Math.floor(Math.abs(escuros * 100 / (n * n) - 50) / 5) * 10;
+  }
+  // Devolve a matriz (array de linhas de booleanos, sem margem). opc.mascara força a máscara (só para o teste).
+  N.qrMatriz = function (texto, opc) {
+    const bytes = Array.from(new TextEncoder().encode(String(texto)));
+    let v = 1;
+    const cap = x => QR_BLOCOS[x][1].reduce((s, [nb, d]) => s + nb * d, 0);
+    while (v <= 10 && 4 + (v < 10 ? 8 : 16) + 8 * bytes.length > 8 * cap(v)) v++;
+    exigir(v <= 10, 'Texto grande demais para o QR.');
+    const total = cap(v), bits = [];
+    const poe = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+    poe(4, 4); poe(bytes.length, v < 10 ? 8 : 16); bytes.forEach(b => poe(b, 8));
+    poe(0, Math.min(4, total * 8 - bits.length)); while (bits.length % 8) bits.push(0);
+    const dados = []; for (let i = 0; i < bits.length; i += 8) dados.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+    for (let i = 0; dados.length < total; i++) dados.push(i % 2 ? 0x11 : 0xEC);
+    const [ec, grupos] = QR_BLOCOS[v], blocos = []; let pos = 0;
+    grupos.forEach(([nb, d]) => { for (let b = 0; b < nb; b++) { const bl = dados.slice(pos, pos + d); pos += d; blocos.push({ d: bl, e: rsResto(bl, ec) }); } });
+    const fim = [], maxD = Math.max(...blocos.map(b => b.d.length));
+    for (let i = 0; i < maxD; i++) blocos.forEach(b => { if (i < b.d.length) fim.push(b.d[i]); });
+    for (let i = 0; i < ec; i++) blocos.forEach(b => fim.push(b.e[i]));
+    const n = 17 + 4 * v, M = Array.from({ length: n }, () => new Array(n).fill(false)), F = Array.from({ length: n }, () => new Array(n).fill(false));
+    const fixo = (r, c, val) => { M[r][c] = !!val; F[r][c] = true; };
+    for (let i = 0; i < n; i++) { fixo(6, i, i % 2 === 0); fixo(i, 6, i % 2 === 0); }
+    [[0, 0], [0, n - 7], [n - 7, 0]].forEach(([r0, c0]) => { for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+      const rr = r0 + r, cc = c0 + c; if (rr < 0 || cc < 0 || rr >= n || cc >= n) continue;
+      const d = Math.max(Math.abs(r - 3), Math.abs(c - 3)); fixo(rr, cc, d !== 2 && d !== 4); } });
+    const al = QR_ALINH[v];
+    al.forEach(r0 => al.forEach(c0 => { if ((r0 === 6 && c0 === 6) || (r0 === 6 && c0 === al[al.length - 1]) || (r0 === al[al.length - 1] && c0 === 6)) return;
+      for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) fixo(r0 + r, c0 + c, Math.max(Math.abs(r), Math.abs(c)) !== 1); }));
+    const formato = m => { const d = (0 << 3) | m; let r = d; for (let i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537); return ((d << 10) | r) ^ 0x5412; };
+    const poeFormato = m => {
+      const f = formato(m), b = i => (f >>> i) & 1;
+      for (let i = 0; i <= 5; i++) fixo(i, 8, b(i));
+      fixo(7, 8, b(6)); fixo(8, 8, b(7)); fixo(8, 7, b(8));
+      for (let i = 9; i < 15; i++) fixo(8, 14 - i, b(i));
+      for (let i = 0; i < 8; i++) fixo(8, n - 1 - i, b(i));
+      for (let i = 8; i < 15; i++) fixo(n - 15 + i, 8, b(i));
+      fixo(n - 8, 8, 1);
+    };
+    poeFormato(0);
+    if (v >= 7) { let r = v; for (let i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25); const vb = (v << 12) | r;
+      for (let i = 0; i < 18; i++) { const b = (vb >>> i) & 1, a = n - 11 + (i % 3), c = Math.floor(i / 3); fixo(c, a, b); fixo(a, c, b); } }
+    let k = 0;
+    for (let dir = n - 1; dir >= 1; dir -= 2) {
+      if (dir === 6) dir = 5;
+      for (let vert = 0; vert < n; vert++) for (let j = 0; j < 2; j++) {
+        const c = dir - j, sobe = ((dir + 1) & 2) === 0, r = sobe ? n - 1 - vert : vert;
+        if (!F[r][c] && k < fim.length * 8) { M[r][c] = ((fim[k >>> 3] >>> (7 - (k & 7))) & 1) === 1; k++; }
+      }
+    }
+    const comMascara = m => { const X = M.map(l => l.slice()); for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (!F[r][c] && qrMascara(m, r, c)) X[r][c] = !X[r][c]; return X; };
+    let melhor = opc && opc.mascara != null ? opc.mascara : null;
+    if (melhor == null) { let pMin = Infinity; for (let m = 0; m < 8; m++) { poeFormato(m); const p = qrPenalidade(comMascara(m)); if (p < pMin) { pMin = p; melhor = m; } } }
+    poeFormato(melhor);
+    const R = comMascara(melhor); R.versao = v; R.mascara = melhor;
+    return R;
+  };
+  N.qrSvg = function (texto, cor) {   // SVG com 2 módulos de margem
+    const M = N.qrMatriz(texto), n = M.length, t = n + 4; let d = '';
+    M.forEach((l, r) => l.forEach((x, c) => { if (x) d += `M${c + 2} ${r + 2}h1v1h-1z`; }));
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${t} ${t}" shape-rendering="crispEdges"><rect width="${t}" height="${t}" fill="#fff"/><path d="${d}" fill="${cor || '#000'}"/></svg>`;
+  };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = N; else root.MML = N;
 })(typeof window !== 'undefined' ? window : globalThis);

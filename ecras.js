@@ -295,7 +295,7 @@
       codigos.length ? h('div', { class: 'info' }, r.tipo === 'guia' ? 'Número da guia: escrever no papel que segue com a mercadoria.' :
         r.tipo === 'embalagem' ? 'Escrever estes códigos nas embalagens (um por saco ou caixa):' :
         r.tipo === 'enxertia' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas enxertadas:' : r.tipo === 'garfos' ? 'Escrever este código nos garfos (ou no saco que os guarda):' : r.tipo === 'inventario_mudas' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas contado:' :
-        r.tipo === 'entrada_cofre' ? 'Escrever este código no saco das sementes (ou num papel junto dos rizomas):' : 'Escrever este código na ficha e na placa do lote:') : null,
+        r.tipo === 'entrada_cofre' ? 'Escrever este código no saco das sementes (ou num papel junto dos rizomas):' : r.tipo === 'sementes_arvore' ? 'Escrever este código na etiqueta do saco (ou pedir ao escritório a etiqueta com QR) e levar o saco para o cofre:' : 'Escrever este código na ficha e na placa do lote:') : null,
       codigos.map(c => h('div', { class: 'codigo' }, c)),
       r.diferenca != null && Math.abs(r.diferenca) > 5 ? h('div', { class: 'info' }, `Diferença de ${N.fmt(r.diferenca)} L em relação ao saldo do sistema: comunicar à chefia hoje.`) : null,
       r.tipo === 'guia' ? btn('Imprimir guia', () => imprimirGuia(r)) : null,
@@ -359,13 +359,16 @@
     const pes = selPessoa(c.n_mec);
     const faz = sel(S.dados.tabelas.Fazenda.map(f => [f.Fazenda_ID, f.Fazenda_Nome]), c.fazenda, 'Todas');
     const f = escolherFicheiroListas(configuracao);
+    const env = inp('password', c.envio || '', { placeholder: 'https://… (do fluxo «MML Enviar»)', autocomplete: 'off' });   // S3b (D218): fica só neste aparelho
     ecra('Configuração',
       h('div', { class: 'info' }, 'Cada aparelho tem o seu número (T01, T02…). Dois aparelhos nunca podem usar o mesmo: os códigos dos registos dependem dele.'),
       campo('Este aparelho', tab), campo('Quem regista', pes), campo('Fazenda habitual', faz, 'aparece primeiro nas listas'),
+      campo('Envio automático (endereço)', env, 'se estiver preenchido, «Enviar» manda o ficheiro sozinho quando houver rede; vazio = como até agora'),
       btn('Guardar', async () => {
         if (!tab.value || !pes.value) return aviso('Escolher o aparelho e a pessoa.');
+        if (env.value.trim() && !N.enderecoEnvioValido(env.value)) return aviso('O endereço do envio automático não é válido: copiar outra vez o endereço do fluxo (começa por https://).');
         if (c.tablet && c.tablet !== tab.value && S.registos.some(r => !r.enviado)) return aviso('Há registos por enviar feitos como ' + c.tablet + ': enviar primeiro.');
-        S.cfg = { tablet: tab.value, n_mec: pes.value, fazenda: faz.value }; await persistir(); aviso('Configuração guardada.', 'ok'); inicio();
+        S.cfg = { tablet: tab.value, n_mec: pes.value, fazenda: faz.value, envio: env.value.trim() || undefined }; await persistir(); aviso('Configuração guardada.', 'ok'); inicio();
       }),
       h('h2', {}, 'Dados (listas e stock)'),
       h('div', { class: 'cartao' }, h('div', { class: 't' }, `Dados de ${String(S.dados.gerado_em).slice(0, 16).replace('T', ' ')}`),
@@ -511,6 +514,19 @@
 
   // ------------------------------------------------------------ guia de transporte
   // modo 'mudas' (D214, Mudas › Carregar): só mudas, da estufa ou do viveiro para a fazenda (FAZ: ficam lá até serem plantadas)
+  // D222 (S10): quadro para assinar com o dedo (ou o rato). Vazio = sem assinatura (opcional, D192). Devolve a imagem em JPEG (fundo branco).
+  function quadroAssinatura(titulo, ajuda) {
+    const cv = h('canvas', { width: 600, height: 180, style: 'width:100%;max-width:600px;height:auto;border:1px solid #bbb;border-radius:8px;background:#fff;touch-action:none' });
+    const cx = cv.getContext('2d'); let riscou = false, ant = null;
+    const limpar = () => { cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height); cx.strokeStyle = '#111'; cx.lineWidth = 3; cx.lineCap = 'round'; riscou = false; };
+    const ponto = e => { const b = cv.getBoundingClientRect(); return [(e.clientX - b.left) * cv.width / b.width, (e.clientY - b.top) * cv.height / b.height]; };
+    cv.onpointerdown = e => { ant = ponto(e); cv.setPointerCapture(e.pointerId); };
+    cv.onpointermove = e => { if (!ant) return; const p = ponto(e); cx.beginPath(); cx.moveTo(...ant); cx.lineTo(...p); cx.stroke(); ant = p; riscou = true; };
+    cv.onpointerup = cv.onpointercancel = () => { ant = null; };
+    limpar();
+    return { el: h('div', { style: 'margin-top:8px' }, h('label', {}, titulo, h('small', {}, ' · ' + (ajuda || 'opcional'))), cv,
+      h('div', {}, h('button', { class: 'btn sec peq', type: 'button', onclick: limpar }, 'Limpar'))), valor: () => riscou ? cv.toDataURL('image/jpeg', 0.6) : '' };
+  }
   function guia(modo) {
     const soMudas = modo === 'mudas';
     marcar('guia', soMudas ? 'mudas' : null);
@@ -520,8 +536,10 @@
       eq: selEquip(e => e.Matricula, 'Outra viatura'), mat: inp('text', '', { placeholder: 'matrícula' }), mot: selPessoa(null, 'Motorista de fora'), transp: inp('text', '', { placeholder: 'transportador / motorista de fora' }),
       hora: inp('time'), obs: h('textarea', {}) };
     const stockDiv = h('div', {}), livres = h('div', {}), linhasS = [], linhasL = [];
+    const asE = quadroAssinatura('Assinatura de quem faz a guia'), asM = quadroAssinatura('Assinatura do motorista', 'opcional; o motorista assina ao levar a carga');
+    const cxAs = h('div', {}, h('h2', {}, 'Assinaturas (guia interna)'), asE.el, asM.el);
     const cxDL = campo('Destino', c.destL), cxDT = h('div', { class: 'dois' }, campo('Destino', c.destT), campo('Cliente / entidade', c.ent)), cxMat = campo('Matrícula', c.mat), cxTr = campo('Transportador', c.transp);
-    function vis() { const i = c.tipoDest.value === 'i'; cxDL.hidden = !i; cxDT.hidden = i; if (!i && c.fin.value === 'Interno') c.fin.value = 'Venda'; if (i) c.fin.value = 'Interno'; cxMat.hidden = !!c.eq.value; cxTr.hidden = !!c.mot.value; }
+    function vis() { const i = c.tipoDest.value === 'i'; cxDL.hidden = !i; cxAs.hidden = !i; cxDT.hidden = i; if (!i && c.fin.value === 'Interno') c.fin.value = 'Venda'; if (i) c.fin.value = 'Interno'; cxMat.hidden = !!c.eq.value; cxTr.hidden = !!c.mot.value; }
     function carregarStock() {
       linhasS.length = 0;
       const bat = N.batches(), ss = N.saldos().filter(s => s.Lote_ID === c.ori.value && I.item[s.Item_ID] && (!soMudas || I.item[s.Item_ID].Item_Tipo_ID === 'MUD'));
@@ -553,29 +571,55 @@
       h('h2', {}, 'O que vai · do stock da origem'), stockDiv,
       h('h2', {}, 'Fora do inventário (só no papel da guia)'), h('div', { class: 'mut' }, 'Não mexe no stock. Para o que não está registado, ex.: ferramenta emprestada.'),
       livres, h('button', { class: 'btn sec peq', type: 'button', onclick: maisLivre }, '+ outro artigo'),
-      campo('Observações', c.obs),
-      btn('Guardar guia', () => registar(() => N.guia({ numero: c.num.value, data: c.data.value, origem: c.ori.value, destino_lote: c.tipoDest.value === 'i' ? c.destL.value : '', destino_texto: c.destT.value, entidade: c.ent.value,
+      campo('Observações', c.obs), cxAs,
+      btn('Guardar guia', () => registar(() => N.guia({ assinaturas: c.tipoDest.value === 'i' ? { E: asE.valor(), M: asM.valor() } : {}, numero: c.num.value, data: c.data.value, origem: c.ori.value, destino_lote: c.tipoDest.value === 'i' ? c.destL.value : '', destino_texto: c.destT.value, entidade: c.ent.value,
         finalidade: c.fin.value, equipamento: c.eq.value, matricula: c.mat.value, motorista: c.mot.value, transportador: c.transp.value, hora_saida: c.hora.value, obs: c.obs.value,
         linhas_stock: linhasS.map(l => ({ Item_ID: l.s.Item_ID, Batch_GUID: l.s.Batch_GUID, qtd: l.q.value })), linhas_livres: linhasL.map(l => ({ descricao: l.d.value, qtd: l.q.value, unidade: l.u.value })) }), () => guia(modo))));
     vis(); carregarStock();
   }
-  // Imprimir guia (D170): página de impressão feita no aparelho, sem rede. O PDF oficial continua a sair no escritório (gerar_documentos.py).
+  // Imprimir guia (D170; desenho de 2026-12-06 = o da guia do escritório, rev. 02): feita no aparelho, sem rede. Uma folha A4 com duas vias
+  // (motorista e entrega) e linha de corte; com mais de 6 produtos, cada via numa folha. QR só com o n.º da guia (D221).
+  // O nome do PDF (título da página ao imprimir) segue a regra do SharePoint: AAAAMMDD_<n.º da guia>.
   function imprimirGuia(r) {
     const d = r.tabelas.Documento[0], ls = r.tabelas.Documento_Linha;
     if (!d) return aviso('Este registo não tem guia.');
     const destino = d.Lote_Destino_ID ? N.nomeLote(d.Lote_Destino_ID) : [d.Destino_Texto, d.Entidade].filter(Boolean).join(' · ');
     const pessoa = n => n ? `${N.nomePessoa(n)} (${n})` : '';
-    const viatura = d.Equipamento_ID ? N.nomeEquip(d.Equipamento_ID) : d.Matricula;
-    const lin = (k, v) => h('tr', {}, h('th', {}, k), h('td', {}, v || '—'));
-    const folha = h('div', { class: 'folha' },
-      h('h1', {}, `Guia de transporte ${d.Numero}`), h('div', { class: 'mut' }, 'Mamaland Angola · documento feito no aparelho ' + (d.Dispositivo_ID || '')),
-      h('table', { class: 'cab' }, lin('Data', `${d.Data}${d.Hora_Saida ? ' · saída às ' + d.Hora_Saida : ''}`), lin('Origem', N.nomeLote(d.Lote_Origem_ID)), lin('Destino', destino),
-        lin('Finalidade', d.Finalidade), lin('Viatura', viatura), lin('Motorista', pessoa(d.Motorista_N_Mec) || d.Transportador), lin('Expedido por', pessoa(d.Expedido_Por))),
-      h('table', { class: 'linhas' }, h('tr', {}, h('th', {}, 'N.º'), h('th', {}, 'Descrição'), h('th', {}, 'Quantidade'), h('th', {}, 'Un.'), h('th', {}, 'Recebido')),
-        ls.map(l => h('tr', {}, h('td', {}, l.N_Linha), h('td', {}, l.Descricao + (l.Item_ID ? '' : ' (fora do inventário)')), h('td', {}, N.fmt(l.Quantidade, 3)), h('td', {}, l.Unidade_ID || ''), h('td', {}, '')))),
-      d.Observacao ? h('p', {}, 'Observações: ' + d.Observacao) : null,
-      h('div', { class: 'assin' }, ['Expedido por', 'Motorista', 'Recebido por (nome, data e hora)'].map(t => h('div', {}, h('div', { class: 'traco' }), t))));
-    ecra('Imprimir guia', folha, h('div', { class: 'nao-imprimir' }, btn('Imprimir', () => window.print()), btn('Voltar aos meus registos', registos, 'sec')));
+    const viatura = [d.Equipamento_ID ? N.nomeEquip(d.Equipamento_ID) : '', d.Matricula].filter(Boolean).join(' · ');
+    const dataPt = String(d.Data || '').split('-').reverse().join('/');
+    const qr = N.qrSvg(d.Numero, '#173C30');
+    const meia = ls.length <= 6;
+    const c = (t, v, cl) => h('div', { class: 'c' + (cl ? ' ' + cl : '') }, h('small', {}, t), h('div', { class: 'v' }, v || ''));
+    const sec = (n, t) => h('h2', {}, h('i', {}, n), t);
+    const via = (titulo, nota) => h('div', { class: 'via' + (meia ? ' meia' : '') },
+      h('div', { class: 'top' }, h('img', { src: 'logo.png', alt: 'Mamaland' }),
+        h('div', { class: 'tit' }, h('div', { class: 'nv' }, titulo), h('b', {}, 'GUIA DE TRANSPORTE'), h('div', { class: 'sub' }, 'Produtos agrícolas, plantas e materiais'))),
+      h('div', { class: 'id' }, h('div', { class: 'cx n' }, h('small', {}, 'N.º da guia'), h('b', {}, d.Numero)),
+        h('div', { class: 'cx' }, h('small', {}, 'Data'), h('b', {}, dataPt)), h('div', { class: 'cx' }, h('small', {}, 'Hora de saída'), h('b', {}, d.Hora_Saida || '')),
+        h('div', { class: 'qr', html: qr })),
+      sec(1, 'Origem e destino'),
+      h('div', { class: 'g g3' }, c('Origem', N.nomeLote(d.Lote_Origem_ID)), c('Destino', destino), c('Finalidade', d.Finalidade)),
+      sec(2, 'Transporte'),
+      h('div', { class: 'g g3' }, c('Viatura', viatura), c('Motorista', pessoa(d.Motorista_N_Mec) || d.Transportador), c('Responsável pela expedição', pessoa(d.Expedido_Por))),
+      sec(3, 'Produtos transportados'),
+      h('table', {}, h('tr', {}, h('th', { style: 'width:6%' }, 'N.º'), h('th', {}, 'Produto'), h('th', { class: 'r', style: 'width:13%' }, 'Qtd.'), h('th', { style: 'width:7%' }, 'Un.'), h('th', { style: 'width:15%' }, 'Recebido')),
+        ls.map(l => h('tr', {}, h('td', {}, l.N_Linha), h('td', {}, l.Descricao + (l.Item_ID ? '' : ' (fora do inventário)')), h('td', { class: 'r' }, N.fmt(l.Quantidade, 3)), h('td', {}, l.Unidade_ID || ''), h('td', {}, ''))),
+        Array.from({ length: Math.max(0, (meia ? 3 : 8) - ls.length) }, () => h('tr', { class: 'vazia' }, h('td', {}), h('td', {}), h('td', {}), h('td', {}), h('td', {})))),
+      d.Observacao ? h('div', { class: 'obs' }, h('b', {}, 'Observações: '), d.Observacao) : null,
+      h('div', { class: 'assin' }, [['Expedição', 'Expedido', pessoa(d.Expedido_Por)], ['Motorista', 'Motorista', pessoa(d.Motorista_N_Mec) || d.Transportador], ['Receção', 'Recebido', '']].map(([t, p, nome]) => {
+        const img = N.assinaturaDe(r, p);   // D222: a assinatura feita no aparelho
+        return h('div', { class: 'cx' }, h('small', {}, t), h('div', { class: 'ass' }, img ? h('img', { src: img }) : null), h('div', { class: 'nm' }, nome || 'Nome, data e hora')); })),
+      h('div', { class: 'rod' }, h('span', {}, `Mamaland Angola · Guia de transporte · feita no aparelho ${d.Dispositivo_ID || ''}`), h('span', {}, nota)));
+    const folha = h('div', { class: 'folha gt' }, via('VIA DO MOTORISTA', 'Acompanha a mercadoria; mostrar quando pedida.'),
+      meia ? h('div', { class: 'corte' }, '✂ cortar aqui') : null, via('VIA DA ENTREGA', 'Fica com quem recebe.'));
+    const imprimir = () => {
+      const antes = document.title;
+      document.title = `${String(d.Data || '').replace(/-/g, '')}_${d.Numero}`;
+      window.addEventListener('afterprint', () => { document.title = antes; }, { once: true });
+      window.print();
+    };
+    ecra('Imprimir guia', h('div', { class: 'nao-imprimir info' }, 'Ao gravar em PDF, o nome já vem certo: ' + `${String(d.Data || '').replace(/-/g, '')}_${d.Numero}.pdf`),
+      h('div', { class: 'gt-ver' }, folha), h('div', { class: 'nao-imprimir' }, btn('Imprimir', imprimir), btn('Voltar aos meus registos', registos, 'sec')));
   }
   function receber() {
     const lista = N.guiasAbertas();
@@ -585,12 +629,12 @@
   }
   function receberUma(d) {
     marcar('receberUma', d.Documento_GUID);
-    const data = inp('date', N.hoje(), { max: N.hoje() }), hora = inp('time'), obs = h('textarea', {}), qs = {};
+    const data = inp('date', N.hoje(), { max: N.hoje() }), hora = inp('time'), obs = h('textarea', {}), qs = {}, asR = quadroAssinatura('Assinatura de quem recebe');
     ecra('Receber ' + d.Numero, h('div', { class: 'cartao' }, h('div', { class: 't' }, `${N.nomeLote(d.Lote_Origem_ID)} → ${N.nomeLote(d.Lote_Destino_ID)}`), h('div', { class: 's' }, 'Guia de ' + String(d.Data).slice(0, 10))),
       h('div', { class: 'dois' }, campo('Data de chegada', data), campo('Hora de chegada', hora)), h('h2', {}, 'Conferir: o que chegou'),
       (d.linhas || []).map(l => { qs[l.Linha_GUID] = inp('number', l.Quantidade); return h('div', { class: 'linha' }, h('div', {}, h('b', {}, l.Descricao || N.nomeItem(l.Item_ID)), h('div', { class: 'mut' }, `expedido: ${N.fmt(l.Quantidade, 3)} ${l.Unidade_ID || ''}`)), qs[l.Linha_GUID]); }),
-      campo('Observações', obs, 'faltas, danos'),
-      btn('Confirmar receção', () => registar(() => N.receberGuia({ documento: d.Documento_GUID, data: data.value, hora_chegada: hora.value, obs: obs.value,
+      campo('Observações', obs, 'faltas, danos'), asR.el,
+      btn('Confirmar receção', () => registar(() => N.receberGuia({ documento: d.Documento_GUID, data: data.value, hora_chegada: hora.value, obs: obs.value, assinatura: asR.valor(),
         recebido: Object.fromEntries(Object.entries(qs).map(([k, e]) => [k, e.value])) }))));
   }
 
@@ -767,6 +811,7 @@
     ecra('Mudas', h('div', { class: 'info' }, 'Tudo começa no cofre de sementes (também os rizomas). Do cofre semeia-se no pote, na estufa ou no lote; as mudas carregam-se para a fazenda e plantam-se no lote do campo.'),
       h('div', { class: 'grelha' },
         tile('①', 'Entrada no cofre', 'sementes e rizomas: compra, oferta, ação social', entradaCofre),
+        tile('①b', 'Sementes das nossas árvores', 'laboratório: frutos de 1 árvore-mãe → cofre', sementesArvore),
         tile('②', 'Semear', 'no pote, na estufa ou no lote', semear),
         tile('③', 'Carregar', 'da estufa para a fazenda (guia)', () => guia('mudas')),
         tile('④', 'Plantar', nG ? `${nG} guia(s) a caminho` : 'no lote do campo', plantar, nG ? 'aviso' : 'dest'),
@@ -785,6 +830,28 @@
       h('div', { class: 'dois' }, campo('Origem', c.ori), campo('De quem', c.forn)), cxDoc, campo('Observações', c.obs),
       btn('Guardar entrada', () => registar(() => N.entradaCofre({ data: c.data.value, lote: c.lote.value, item: c.item.value, qtd: c.q.value, origem: c.ori.value, fornecedor: c.forn.value,
         doc_tipo: c.dt.value, doc_numero: c.dn.value, obs: c.obs.value }), entradaCofre)));
+  }
+  // S9 (D221): sementes das nossas árvores. No laboratório: 1 árvore-mãe = 1 lote de sementes; cada fruto com o n.º de sementes; 1 etiqueta por lote → cofre da Tchiela
+  function sementesArvore() {
+    marcar('sementesArvore');
+    const arvs = Object.values(I.arvore).sort((a, b) => a.Arvore_ID.localeCompare(b.Arvore_ID));
+    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), col: inp('date', '', { max: N.hoje() }),
+      arv: sel(arvs.map(a => [a.Arvore_ID, `${a.Arvore_ID}${a.Codigo_Etiqueta ? ' · ' + a.Codigo_Etiqueta : ''}${I.esp[a.Especie_ID] ? ' · ' + I.esp[a.Especie_ID].Nome_Comum_PT : ''}`, a.Lote_ID || '']), null, 'Escolher a árvore-mãe…'),
+      item: sel([], null, '—'), lote: selLote(['CFS'], N.COFRE_SEMENTES), rej: inp('number', '', { placeholder: '0', step: '1' }), lab: inp('text', '', { placeholder: 'ex.: ETIQLAB-038 (se houver)' }), obs: h('textarea', {}) };
+    const frutos = [], dF = h('div', {}), tot = h('div', { class: 'mut' });
+    const soma = () => { const s = frutos.reduce((a, f) => a + (N.num(f.sementes.value) || 0), 0), r = N.num(c.rej.value) || 0;
+      tot.textContent = `${frutos.length} fruto(s) · ${N.fmt(s)} sementes contadas${r ? ` − ${N.fmt(r)} rejeitadas = ${N.fmt(s - r)} para o cofre` : ''}`; };
+    const maisFruto = () => { const f = { sementes: inp('number', '', { placeholder: 'n.º de sementes', step: '1' }), peso: inp('number', '', { placeholder: 'peso do fruto (g), se pesado' }) };
+      f.sementes.oninput = soma; frutos.push(f); dF.append(h('div', { class: 'cartao' }, h('b', {}, `Fruto ${frutos.length}`), h('div', { class: 'dois' }, f.sementes, f.peso))); soma(); };
+    c.arv.onchange = () => { const ss = N.sementesDaArvore(c.arv.value); c.item.replaceChildren(...(ss.length ? ss : []).map(i => h('option', { value: i.Item_ID }, `${i.Nome} (${i.Unidade_ID})`)),
+      ...(ss.length ? [] : [h('option', { value: '' }, c.arv.value ? 'Não há sementes desta espécie na biblioteca' : '—')])); };
+    c.rej.oninput = soma; maisFruto();
+    ecra('Sementes das nossas árvores', h('div', { class: 'info' }, 'No laboratório: os frutos de uma árvore-mãe fazem um lote de sementes. Registar cada fruto com o n.º de sementes. No fim, o código do lote vai na etiqueta do saco, que segue para o cofre.'),
+      campo('Data do registo', c.data), campo('Árvore-mãe', c.arv), campo('Sementes', c.item), campo('Data da colheita dos frutos', c.col, 'se for outro dia'),
+      h('h2', {}, 'Frutos'), dF, h('button', { class: 'btn sec peq', type: 'button', onclick: maisFruto }, '+ fruto'), tot,
+      campo('Sementes rejeitadas', c.rej, 'as que não servem (ficam como perda)'), campo('Cofre', c.lote), campo('Código da etiqueta do laboratório', c.lab, 'opcional'), campo('Observações', c.obs),
+      btn('Guardar lote de sementes', () => registar(() => N.sementesArvore({ data: c.data.value, colheita: c.col.value, arvore: c.arv.value, item: c.item.value, lote: c.lote.value,
+        rejeitadas: c.rej.value, etiqueta_lab: c.lab.value, obs: c.obs.value, frutos: frutos.map(f => ({ sementes: f.sementes.value, peso: f.peso.value })) }), sementesArvore)));
   }
   function semear() {
     marcar(null);
@@ -979,9 +1046,14 @@
       maqs.push(r); dQ.append(h('div', { class: 'cartao' }, r.e, h('div', { style: 'margin-top:8px' }, campo('Operador', r.op)),
         h('div', { class: 'dois', style: 'margin-top:8px' }, campo('Horas que a máquina trabalhou neste trabalho', r.hrs), h('div', {}, rotC, r.cont))));
     }
+    // D220 (S6): só as famílias de medição da atividade (Familias_Medicao; vazio ou listas v2.8 = todas); «Outro parâmetro (todos)» nunca impede uma medição (D192)
+    const lista = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean), famsAt = lista(at.Familias_Medicao), atrsAt = lista(at.Atributos_Arvore);
+    const TODOS = '__todos', opcP = l => l.map(p => [p.Parametro_ID, `${p.Nome}${p.Unidade_ID ? ' (' + p.Unidade_ID + ')' : ''}`, p.Familia || '']);
     function maisMed() {
-      const r = { p: sel(S.dados.tabelas.Parametro_Medicao.map(p => [p.Parametro_ID, `${p.Nome}${p.Unidade_ID ? ' (' + p.Unidade_ID + ')' : ''}`, p.Familia || '']), null, 'Escolher…'), v: inp('number', '', { placeholder: 'valor' }),
+      const ps = S.dados.tabelas.Parametro_Medicao, daAt = famsAt.length ? ps.filter(p => famsAt.includes(p.Familia)) : ps;
+      const r = { p: sel([...opcP(daAt), ...(daAt.length < ps.length ? [[TODOS, 'Outro parâmetro (todos)…']] : [])], null, 'Escolher…'), v: inp('number', '', { placeholder: 'valor' }),
         e: sel(S.dados.tabelas.Especie.map(e => [e.Especie_ID, e.Nome_Comum_PT]).sort((x, y) => x[1].localeCompare(y[1], 'pt')), null, 'Espécie (se for por espécie)') };
+      r.p.onchange = () => { if (r.p.value === TODOS) r.p.replaceChildren(h('option', { value: '' }, 'Escolher…'), ...opcP(ps).map(([v, x]) => h('option', { value: v }, x))); };
       meds.push(r); dD.append(h('div', { class: 'cartao' }, h('div', { class: 'dois' }, r.p, r.v), h('div', { style: 'margin-top:8px' }, r.e)));
     }
     // Estado da máquina no fim do trabalho (Equipamento_Estado, Atributo «Estado»): ex.: avariada (AV) → em reparação (MN) → operacional (AT)
@@ -994,7 +1066,7 @@
     // Estado da árvore (Arvore_Estado): árvores do local escolhido; o valor é uma lista quando o atributo a tem
     const arvoresDoLote = () => Object.values(I.arvore).filter(x => x.Lote_ID === c.lote.value).sort((x, y) => x.Arvore_ID.localeCompare(y.Arvore_ID));
     function maisArv() {
-      const r = { a: sel([], null, 'Árvore…'), at: sel(Object.values(I.atributo).filter(x => x.Aplica_A === 'Arvore').map(x => [x.Atributo_ID, x.Nome]), null, 'O que se regista…'), cx: h('div', { style: 'margin-top:8px' }), v: null };
+      const r = { a: sel([], null, 'Árvore…'), at: sel(Object.values(I.atributo).filter(x => x.Aplica_A === 'Arvore' && (!atrsAt.length || atrsAt.includes(x.Atributo_ID))).map(x => [x.Atributo_ID, x.Nome]), null, 'O que se regista…'), cx: h('div', { style: 'margin-top:8px' }), v: null };
       r.lotes = () => { const v = r.a.value; r.a.replaceChildren(h('option', { value: '' }, arvoresDoLote().length ? 'Árvore…' : 'Não há árvores registadas neste local'),
         ...arvoresDoLote().map(x => h('option', { value: x.Arvore_ID }, `${x.Arvore_ID}${x.Codigo_Etiqueta ? ' · ' + x.Codigo_Etiqueta : ''}${x.Especie_ID && I.esp[x.Especie_ID] ? ' · ' + I.esp[x.Especie_ID].Nome_Comum_PT : ''}`))); r.a.value = v; };
       r.at.onchange = () => { const lista = String((I.atributo[r.at.value] || {}).Lista_Valores || '').split(',').filter(Boolean);
@@ -1204,7 +1276,7 @@
   }
   // Editar (D169): reabre o mesmo ecrã com os valores gravados; ao gravar, o novo substitui o antigo; ao sair sem gravar, o antigo volta.
   const ABRIR = {
-    entradaCofre: () => entradaCofre(), semearEstufa: () => semearEstufa(), semearLote: () => semearLote(), plantar: () => plantar(), morreram: () => morreram(),   // D214
+    entradaCofre: () => entradaCofre(), sementesArvore: () => sementesArvore(), semearEstufa: () => semearEstufa(), semearLote: () => semearLote(), plantar: () => plantar(), morreram: () => morreram(),   // D214
     colheita: () => colheita(), guia: a => guia(a), combustivel: a => combustivel(a), garfos: () => garfos(), enxertia: () => enxertia(), mudasInv: () => mudasInv(),
     contagem: a => contagem(a), atividade: () => atividade(), substrato: () => substrato(), tubos: () => tubos(), sementeira: () => sementeira(), biofertilizante: () => biofertilizante(),
     etapa: a => { const s = N.stockPara('PRO-02').find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O lote de produção já não está à espera desta etapa.'); etapa(s); },
@@ -1234,8 +1306,18 @@
     const ficheiro = new File([texto], nome, { type: 'application/json' });
     N.marcarEnviados(ids, nome);
     const gravado = persistir();   // grava em paralelo: a partilha tem de começar logo a seguir ao toque
-    let partilhado = false, naPasta = false;
-    if (PASTA.h && (PASTA.ok || await pastaPermissao(true))) {   // D199: no PC ligado à pasta, o ficheiro vai direto para Enviar
+    let partilhado = false, naPasta = false, automatico = false;
+    if (S.cfg && S.cfg.envio && navigator.onLine !== false) {   // S3b (D218): envio automático pelo fluxo; se falhar, segue pelos caminhos de sempre
+      const ac = new AbortController(), t = setTimeout(() => ac.abort(), 30000);
+      try {
+        const r = await fetch(N.urlEnvio(S.cfg.envio, nome), { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: texto, signal: ac.signal });
+        automatico = r.ok;
+        if (!r.ok) aviso(`O envio automático falhou (resposta ${r.status}): o ficheiro vai pela pasta, pela partilha ou pelas Transferências.`);
+      } catch (e) { aviso('Sem envio automático (' + (e.name === 'AbortError' ? 'sem resposta em 30 s' : e.message) + '): o ficheiro vai pela pasta, pela partilha ou pelas Transferências.'); }
+      finally { clearTimeout(t); }
+    }
+    if (automatico) naPasta = true;
+    else if (PASTA.h && (PASTA.ok || await pastaPermissao(true))) {   // D199: no PC ligado à pasta, o ficheiro vai direto para Enviar
       try { await enviarParaPasta(nome, texto); naPasta = true; } catch (e) { aviso('Não consegui escrever na pasta Enviar (' + e.message + '): o ficheiro vai pela partilha ou pelas Transferências.'); }
     }
     if (!naPasta && navigator.canShare && navigator.canShare({ files: [ficheiro] })) {
@@ -1244,7 +1326,8 @@
     if (!naPasta && !partilhado) { const a = h('a', { href: URL.createObjectURL(ficheiro), download: nome }); document.body.append(a); a.click(); a.remove(); }
     await gravado;
     ecra('Ficheiro criado', h('div', { class: 'cartao' }, h('div', { class: 't' }, '✔ ' + nome), h('div', { class: 's' }, `${ids.length} registos`)),
-      h('div', { class: naPasta ? 'cartao' : 'info' }, naPasta ? 'O ficheiro foi para a pasta Enviar (OneDrive). O escritório importa-o sozinho e as listas novas chegam a este PC sozinhas, normalmente em menos de meia hora.'
+      h('div', { class: naPasta ? 'cartao' : 'info' }, automatico ? 'O ficheiro foi enviado sozinho para a pasta Enviar (OneDrive). O escritório importa-o e a confirmação chega com as listas novas.'
+        : naPasta ? 'O ficheiro foi para a pasta Enviar (OneDrive). O escritório importa-o sozinho e as listas novas chegam a este PC sozinhas, normalmente em menos de meia hora.'
         : partilhado ? 'O ficheiro foi entregue à aplicação escolhida: confirmar que fica na pasta MML_Sincronizacao › Enviar, no OneDrive.'
         : 'O ficheiro ficou nas Transferências deste aparelho. Pô-lo na pasta MML_Sincronizacao › Enviar, no OneDrive.'),
       h('div', { class: 'info' }, 'Estes registos já não se editam nem se apagam neste aparelho. Ficam «confirmados» quando o escritório os importar e este aparelho receber as listas novas. Se o ficheiro se perder, a app avisa e deixa voltar a criá-lo, sem repetir nada.'),
@@ -1285,7 +1368,7 @@
       const res = [];
       for (const [nome, fn] of [['inicio', inicio], ['colheita', colheita], ['processamento', processamento], ['embalagem', embalagem], ['guia', guia], ['receber', receber],
         ['combustivel-a', () => combustivel('a')], ['combustivel-e', () => combustivel('e')], ['combustivel-c', () => combustivel('c')], ['atividade', atividade], ['biopot', biopot], ['substrato', substrato], ['tubos', tubos], ['sementeira', sementeira], ['enxertia', enxertia], ['garfos', garfos], ['inventario-mudas', mudasInv], ['contagem', contagem], ['contagem-armazem', () => contagem('armazem')], ['contagem-sementes', () => contagem('sementes')], ['contagem-mudas', () => contagem('mudas')], ['inventario-bio', inventarioBio], ['cam08', () => atividade('CAM-08')], ['biofertilizante', biofertilizante], ['stock', stock],
-        ['mudas', mudas], ['entrada-cofre', entradaCofre], ['semear', semear], ['semear-estufa', semearEstufa], ['semear-lote', semearLote], ['carregar', () => guia('mudas')], ['plantar', plantar], ['morreram', morreram],   // D214
+        ['mudas', mudas], ['entrada-cofre', entradaCofre], ['sementes-arvore', sementesArvore], ['atividade-cam08', () => atividade('CAM-08')], ['atividade-bio02', () => atividade('BIO-02')], ['semear', semear], ['semear-estufa', semearEstufa], ['semear-lote', semearLote], ['carregar', () => guia('mudas')], ['plantar', plantar], ['morreram', morreram],   // D214
         ['registos', registos], ['configuracao', configuracao]]) {
         try { fn(); res.push(`${nome}:${/\[object /.test($('#ecra').textContent) ? 'ERRO [object] no ecrã' : $('#ecra').children.length}`); } catch (e) { res.push(`${nome}:ERRO ${e.message}`); }
       }
@@ -1342,7 +1425,7 @@
         await registar(() => N.guia({ data: N.hoje(), origem: 'ARM-003', destino_lote: '', destino_texto: dt.value, finalidade: 'Interno', linhas_livres: [{ descricao: livre.value, qtd: ql.value, unidade: 'un' }] }));
         const r = S.registos[S.registos.length - 1];
         if (S.registos.length !== antes + 1 || !r.ui || r.ui.chave !== 'guia') throw new Error('a guia não ficou gravada com os campos');
-        imprimirGuia(r); if (!$('#ecra .folha')) throw new Error('sem folha de impressão');
+        imprimirGuia(r); if (!$('#ecra .folha')) throw new Error('sem folha de impressão'); if (!$('#ecra .folha .qr svg')) throw new Error('guia sem QR');
         editar(r); const dt2 = Array.from(document.querySelectorAll('#ecra input[placeholder="nome do destino"]'))[0];
         if (!dt2 || dt2.value !== 'Destino TESTE' || S.registos.includes(r)) throw new Error('editar não repôs os campos');
         inicio(); if (!S.registos.includes(r)) throw new Error('desistir de editar perdeu o registo');

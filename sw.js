@@ -3,9 +3,9 @@
    (ou fica toda ou não fica nenhuma) e espera: só passa a ser usada quando a app pede («Atualizar a app»), e a app só mostra esse
    botão com todos os registos enviados e confirmados na BD (D181). Fechar e abrir a app não muda de versão.
    Mudar a VERSAO sempre que a app mudar (igual a N.VERSAO_APP em nucleo.js; o teste confere). */
-const VERSAO = 'mml-app-2026-12-05a';
+const VERSAO = 'mml-app-2026-12-06a';
 const ESTADO = 'mml-estado';   // cache pequena com o nome da versão em uso
-const FICHEIROS = ['./', 'index.html', 'nucleo.js', 'ecras.js', 'manifest.webmanifest', 'icone.svg'];
+const FICHEIROS = ['./', 'index.html', 'nucleo.js', 'ecras.js', 'manifest.webmanifest', 'icone.svg', 'logo.png'];
 let emUso = null;   // promessa com o nome da versão em uso
 const lerEmUso = () => emUso || (emUso = caches.open(ESTADO).then(c => c.match('em-uso')).then(r => r ? r.text() : null).then(v => v || VERSAO));
 const apagarOutras = manter => caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('mml-app-') && !manter.includes(k)).map(k => caches.delete(k))));
