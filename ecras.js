@@ -97,7 +97,35 @@
     };
     return f;
   }
+  // D250: listas automáticas pelo endereço do fluxo «MML Listas» (Configuração). GET simples, sem cabeçalhos (sem pedido prévio de CORS).
+  // Ao abrir, ao voltar à app, depois de enviar e de 15 em 15 min com rede: em silêncio. Só o toque em «Atualizar listas» mostra o erro.
+  let lendoLink = false;
+  async function lerListasLink(mostrarErro) {   // 'novas' | 'iguais' | 'erro' | '' (sem endereço, sem rede ou já a ler)
+    if (!S.cfg || !S.cfg.listas || lendoLink || (navigator.onLine === false && !mostrarErro)) return '';
+    lendoLink = true;
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 30000);
+    try {
+      const r = await fetch(S.cfg.listas, { cache: 'no-store', signal: ac.signal });
+      if (!r.ok) { const e = new Error(`O endereço das listas respondeu com o erro ${r.status}.`); e.utilizador = true; throw e; }
+      const d = N.lerListasLink(await r.text());
+      if (S.dados && String(d.gerado_em) <= String(S.dados.gerado_em)) return 'iguais';
+      await carregarListas(d); return 'novas';
+    } catch (e) {
+      if (mostrarErro) aviso(e.utilizador ? e.message : 'Não consegui trazer as listas pelo endereço (' + (e.name === 'AbortError' ? 'sem resposta em 30 s' : 'sem rede ou endereço errado') + ').');
+      return 'erro';
+    } finally { clearTimeout(t); lendoLink = false; }
+  }
+  async function verListasLink() {   // em segundo plano: só redesenha o início (nunca um formulário a meio)
+    if (await lerListasLink() === 'novas') { aviso(`Listas atualizadas (de ${dataHora(S.dados.gerado_em)}).`, 'ok'); if (emInicio && !edicao) inicio(); else mostrarFaixa(); }
+  }
   async function atualizarListas() {
+    if (S.cfg && S.cfg.listas) {
+      aviso('A trazer as listas…', 'ok');
+      const r = await lerListasLink(true);
+      if (r === 'novas' || r === 'iguais') { aviso(r === 'novas' ? `Listas atualizadas (de ${dataHora(S.dados.gerado_em)}).` : `Já são as listas mais recentes (de ${dataHora(S.dados.gerado_em)}).`, 'ok'); return inicio(); }
+      return ecra('Atualizar listas', h('div', { class: 'info' }, 'Não foi possível trazer as listas pelo endereço (rede ou fluxo). Pode escolher-se o ficheiro mml_dados.json da pasta MML_Sincronizacao › Listas (app do OneDrive).'),
+        campo('Ficheiro mml_dados.json da pasta Listas', escolherFicheiroListas()), btn('Tentar outra vez', atualizarListas, 'sec'));
+    }
     if (PASTA.h && (PASTA.ok || await pastaPermissao(true))) {
       const novo = await lerListasPasta(true);
       if (S.dados) aviso(novo ? `Listas atualizadas (de ${dataHora(S.dados.gerado_em)}).` : `Já são as listas mais recentes da pasta (de ${dataHora(S.dados.gerado_em)}).`, 'ok');
@@ -294,24 +322,27 @@
     $('#ecra').append(cx); cx.scrollIntoView();
   }
   function sucesso(r, repetir) {
-    const codigos = r.codigos || (r.codigo ? [r.codigo] : []);
+    const seg = r.tipo === 'seguimento';   // mudança de estado (GES-04): não há código a escrever nem «registo igual» (D247)
+    const codigos = seg ? [] : r.codigos || (r.codigo ? [r.codigo] : []);
     ecra('Registo guardado',
       h('div', { class: 'cartao' }, h('div', { class: 't' }, '✔ ' + r.resumo), h('div', { class: 's' }, 'Guardado neste aparelho. Enviar no fim do dia em «Os meus registos».')),
       codigos.length ? h('div', { class: 'info' }, r.tipo === 'guia' ? 'Número da guia: escrever no papel que segue com a mercadoria.' :
         r.tipo === 'embalagem' ? 'Escrever estes códigos nas embalagens (um por saco ou caixa):' :
         r.tipo === 'enxertia' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas enxertadas:' : r.tipo === 'garfos' ? 'Escrever este código nos garfos (ou no saco que os guarda):' : r.tipo === 'inventario_mudas' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas contado:' :
-        r.tipo === 'entrada_cofre' ? 'Escrever este código no saco das sementes (ou num papel junto dos rizomas):' : r.tipo === 'sementes_arvore' ? 'Escrever este código na etiqueta do saco (ou pedir ao escritório a etiqueta com QR) e levar o saco para o cofre:' : 'Escrever este código na ficha e na placa do lote:') : null,
+        r.tipo === 'entrada_cofre' ? 'Escrever este código no saco das sementes (ou num papel junto dos rizomas):' : r.tipo === 'material' ? 'Escrever este código na guia ou na fatura recebida e arquivá-la:' : r.tipo === 'pedido_material' ? 'Número do pedido (para perguntar por ele ou referir na receção):' : r.tipo === 'sementes_arvore' ? 'Escrever este código na etiqueta do saco (ou pedir ao escritório a etiqueta com QR) e levar o saco para o cofre:' : 'Escrever este código na ficha e na placa do lote:') : null,
       codigos.map(c => h('div', { class: 'codigo' }, c)),
       r.diferenca != null && Math.abs(r.diferenca) > 5 ? h('div', { class: 'info' }, `Diferença de ${N.fmt(r.diferenca)} L em relação ao saldo do sistema: comunicar à chefia hoje.`) : null,
       r.tipo === 'guia' ? btn('Imprimir guia', () => imprimirGuia(r)) : null,
-      repetir ? btn('Novo registo igual', repetir, r.tipo === 'guia' ? 'sec' : '') : null, btn('Início', inicio, 'sec'));
+      seg ? btn(r.seg_k === 'RQ' ? 'Pedidos de material' : 'Avarias em aberto', () => listaSeg(r.seg_k || 'AV')) : null,
+      repetir && !seg ? btn('Novo registo igual', repetir, r.tipo === 'guia' ? 'sec' : '') : null, btn('Início', inicio, 'sec'));
   }
 
   // ------------------------------------------------------------ início
   function inicio() {
     if (!S.dados) return semDados();
     if (!S.cfg || !S.cfg.tablet) return configuracao();
-    const nProc = N.stockPara('PRO-02').length, nEmb = N.stockPara('PRO-03').length, nGuias = N.guiasAbertas().length, nEnv = N.porEnviar().length, nGuiasM = N.guiasDeMudas().length, nFer = N.ferramentasFora().length;
+    if (precisaQuem()) return quemRegista();
+    const nProc = N.stockPara('PRO-02').length, nEmb = N.stockPara('PRO-03').length, nGuias = N.guiasAbertas().length, nEnv = N.porEnviar().length, nGuiasM = N.guiasDeMudas().length, nFer = N.ferramentasFora().length, nAbertos = k => new Set(((k === 'AV' ? N.seguimento().avarias : N.seguimento().requisicoes) || []).filter(l => !((N.seguimento().fechados || {})[k] || []).includes(l.estado)).map(l => l.id)).size, nAv = nAbertos('AV'), nRq = nAbertos('RQ');   // D246, D248
     const fora = N.enviadosForaDaBD(), nConf = fora.espera.length;
     const tile = (ic, txt, sub, fn, cls) => h('button', { class: 'tile ' + (cls || ''), onclick: fn }, h('span', { class: 'ic' }, ic), h('span', {}, txt, h('br'), h('small', {}, sub)));
     ecra('', avisoEnviados(),
@@ -319,10 +350,17 @@
         btn('Retomar a ligação à pasta', async () => { if (await pastaPermissao(true)) { await lerListasPasta(true); aviso('Ligação à pasta retomada.', 'ok'); } inicio(); })) : null,
       listasAntigas() ? h('div', { class: 'info' }, `As listas deste aparelho são de há ${idadeTexto(N.idadeListasHoras())} (${dataHora(S.dados.gerado_em)}). Tocar em «Atualizar listas». `
         + 'Se continuarem antigas, o PC do escritório pode estar desligado: avisar o escritório. Os registos ficam guardados neste aparelho.') : null,
-      h('h2', {}, 'Produção'),
+      linhaQuem(), linhaEstado(),
+      h('h2', {}, 'O meu dia'),   // D250: o que se usa todos os dias fica em cima (exemplo aprovado em trabalho/app_10c)
       h('div', { class: 'grelha' },
-        tile('🌱', 'Colheita', 'cacau, banana e outros frutos', colheita, 'dest'),
-        tile('⚙️', 'Processamento', nProc ? `${nProc} à espera` : 'quebra, fermentação, secagem', processamento),
+        tile('📤', 'Os meus registos', fora.rejeitados.length ? `${fora.rejeitados.length} rejeitado(s): Corrigir` : nEnv ? `${nEnv} por enviar` : nConf ? `${nConf} à espera de confirmação` : 'tudo confirmado na BD', registos, nEnv || fora.semRecibo.length || fora.rejeitados.length ? 'aviso' : ''),
+        tile('🔄', 'Atualizar listas', S.cfg.listas ? 'pelo endereço (também sozinho)' : PASTA.ok ? 'da pasta (também sozinho)' : 'ficheiro da pasta Listas', atualizarListas, listasAntigas() ? 'aviso' : ''),
+        tile('📝', 'Outra atividade', 'campo, viveiro, oficina…', atividade),
+        tile('⚠️', 'Reportar problema', 'avaria, lâmpada, cano, porta…', () => atividade('MNT-04'))),   // D202: só reporta; a manutenção faz a triagem
+      h('h2', {}, 'Produção'),   // ícones: um por botão, sem repetidos (Luís, 2026-12-10, app 2026-12-10b)
+      h('div', { class: 'grelha' },
+        tile('🧺', 'Colheita', 'cacau, banana e outros frutos', colheita, 'dest'),
+        tile('🔥', 'Processamento', nProc ? `${nProc} à espera` : 'quebra, fermentação, secagem', processamento),
         tile('📦', 'Embalagem', nEmb ? `${nEmb} por embalar` : 'sacos e caixas', embalagem)),
       h('h2', {}, 'Viveiro e indústria'),
       h('div', { class: 'grelha' },
@@ -331,25 +369,58 @@
         tile('🌳', 'Enxertia', 'garfo na muda (CCN51)', enxertia),
         tile('✂️', 'Garfos recebidos', 'entrada de garfos comprados', garfos),
         tile('🧪', 'Biofertilizante', 'charume e produto feito', biofertilizante)),
-      h('h2', {}, 'Inventários'),   // melhoria 22: dois botões; por baixo, LOG-04 (contagem), VIV-03 (mudas) e CAM-08 (árvores)
+      h('h2', {}, 'Avarias e manutenção'),   // D248
       h('div', { class: 'grelha' },
+        tile('🛠️', 'Avarias em aberto', nAv ? `${nAv} em aberto` : 'estado no escritório', () => avariasAbertas())),   // D248
+      h('h2', {}, 'Armazém e inventários'),   // melhoria 22: dois botões; por baixo, LOG-04 (contagem), VIV-03 (mudas) e CAM-08 (árvores); D245: Receber material
+      h('div', { class: 'grelha' },
+        tile('🙋', 'Pedir material', 'peças, ferramentas, consumíveis', pedirMaterial),   // D246
+        tile('📋', 'Pedidos de material', nRq ? `${nRq} em aberto` : 'estado no escritório', () => pedidosAbertos()),   // D246, D248
+        tile('🛒', 'Receber material', 'compra SAP, guia interna, avulsa', material),
         tile('🧮', 'Contagem de armazém', 'ferramentas e materiais', () => contagem('armazem')),
-        tile('🌱', 'Inventário biológico', 'sementes, mudas e árvores', inventarioBio),
-        tile('🧰', 'Ferramentas do dia', nFer ? `${nFer} por devolver` : 'entregar e receber (FRM-ARM-03)', ferramentas, nFer ? 'aviso' : '')),   // D234
+        tile('🌾', 'Inventário biológico', 'sementes, mudas e árvores', inventarioBio),
+        tile('🧰', 'Ferramentas do dia', nFer ? `${nFer} por devolver` : 'entregar e receber (FRM-ARM-03)', ferramentas, nFer ? 'aviso' : ''),   // D234
+        tile('📊', 'Stock', 'o que há e onde', stock)),   // D250: Stock passa para «Armazém»
       h('h2', {}, 'Transporte e combustível'),
       h('div', { class: 'grelha' },
         tile('🚚', 'Guia de transporte', 'expedir mudas, cacau, materiais', guia),
         tile('📥', 'Receber guia', nGuias ? `${nGuias} por receber` : 'conferir à chegada', receber, nGuias ? 'aviso' : ''),
         tile('⛽', 'Combustível', 'abastecer, encher, conferir', combustivel)),
-      h('h2', {}, 'Outros'),
+      h('h2', {}, 'Aparelho'),
       h('div', { class: 'grelha' },
-        tile('⚠️', 'Reportar problema', 'avaria, lâmpada, cano, porta…', () => atividade('MNT-04')),   // D202: só reporta; a manutenção faz a triagem
-        tile('📝', 'Outra atividade', 'campo, viveiro, oficina…', atividade),
-        tile('📊', 'Stock', 'o que há e onde', stock),
-        tile('📤', 'Os meus registos', fora.rejeitados.length ? `${fora.rejeitados.length} rejeitado(s): Corrigir` : nEnv ? `${nEnv} por enviar` : nConf ? `${nConf} à espera de confirmação` : 'tudo confirmado na BD', registos, nEnv || fora.semRecibo.length || fora.rejeitados.length ? 'aviso' : ''),
-        tile('🔄', 'Atualizar listas', PASTA.ok ? 'da pasta (também sozinho)' : 'ficheiro da pasta Listas', atualizarListas, listasAntigas() ? 'aviso' : ''),
-        tile('🔧', 'Configuração', `dados de ${String(S.dados.gerado_em).slice(0, 10)}`, configuracao)));
+        tile('⚙️', 'Configuração', `dados de ${String(S.dados.gerado_em).slice(0, 10)}`, configuracao)));
     emInicio = true;
+  }
+  // D250 (D): uma linha com o estado dos registos e a idade das listas; tocar leva a «Os meus registos». Enviar continua a ser decisão da pessoa.
+  function quandoListas() {
+    const g = String(S.dados.gerado_em || '');
+    if (!g) return '';
+    if (listasAntigas()) return ` · ⚠ listas de há ${idadeTexto(N.idadeListasHoras())}`;
+    return ' · listas ' + (g.slice(0, 10) === N.hoje() ? 'de hoje, ' + g.slice(11, 16) : `de ${g.slice(8, 10)}/${g.slice(5, 7)} ${g.slice(11, 16)}`);
+  }
+  function linhaEstado() {
+    const n = N.porEnviar().length, f = N.enviadosForaDaBD(), q = quandoListas();
+    const [cls, txt] = f.rejeitados.length ? ['mal', `⚠ ${f.rejeitados.length} registo(s) rejeitado(s): tocar aqui para corrigir`]
+      : n ? ['aviso', `📤 ${n} registo(s) por enviar: tocar aqui para enviar`]
+      : f.espera.length ? ['espera', `⏳ ${f.espera.length} à espera de confirmação da BD`] : ['ok', '✔ Tudo confirmado na BD'];
+    return h('button', { class: 'linha-estado ' + cls, type: 'button', id: 'linha-estado', onclick: registos }, txt + q);
+  }
+  // D250 (B): quem está a registar à vista, com «Mudar»; uma vez por dia, ao abrir, a app pergunta (com a pessoa de ontem já escolhida)
+  function linhaQuem() {
+    return h('div', { class: 'linha-quem', id: 'linha-quem' }, 'A registar: ', h('b', {}, `${S.cfg.n_mec} · ${N.nomePessoa(S.cfg.n_mec)}`), ' ',
+      h('button', { class: 'btn sec peq', type: 'button', onclick: () => quemRegista(true) }, 'Mudar'));
+  }
+  const precisaQuem = () => !!(S.cfg && S.cfg.tablet && S.cfg.quem_em !== N.hoje());
+  function quemRegista(mudar) {
+    const pes = selPessoa(S.cfg.n_mec);
+    ecra(mudar ? 'Quem regista' : '',
+      h('h1', {}, 'Quem regista hoje neste aparelho?'),
+      h('div', { class: 'info' }, `Os registos ficam com o número de quem os faz. Aparelho ${S.cfg.tablet}.`),
+      campo('Quem regista', pes),
+      btn('Continuar', async () => {
+        if (!pes.value) return aviso('Escolher a pessoa.');
+        S.cfg = Object.assign({}, S.cfg, { n_mec: pes.value, quem_em: N.hoje() }); await persistir(); inicio();
+      }));
   }
   function semDados() {
     ecra('', h('h1', {}, 'Primeira utilização'),
@@ -366,15 +437,21 @@
     const faz = sel(S.dados.tabelas.Fazenda.map(f => [f.Fazenda_ID, f.Fazenda_Nome]), c.fazenda, 'Todas');
     const f = escolherFicheiroListas(configuracao);
     const env = inp('password', c.envio || '', { placeholder: 'https://… (do fluxo «MML Enviar»)', autocomplete: 'off' });   // S3b (D218): fica só neste aparelho
+    const lis = inp('password', c.listas || '', { placeholder: 'https://… (do fluxo «MML Listas»)', autocomplete: 'off' });   // D250: fica só neste aparelho
     ecra('Configuração',
       h('div', { class: 'info' }, 'Cada aparelho tem o seu número (T01, T02…). Dois aparelhos nunca podem usar o mesmo: os códigos dos registos dependem dele.'),
       campo('Este aparelho', tab), campo('Quem regista', pes), campo('Fazenda habitual', faz, 'aparece primeiro nas listas'),
       campo('Envio automático (endereço)', env, 'se estiver preenchido, «Enviar» manda o ficheiro sozinho quando houver rede; vazio = como até agora'),
+      campo('Listas automáticas (endereço)', lis, 'se estiver preenchido, as listas chegam sozinhas quando houver rede; vazio = «Atualizar listas» com o ficheiro'),
       btn('Guardar', async () => {
         if (!tab.value || !pes.value) return aviso('Escolher o aparelho e a pessoa.');
         if (env.value.trim() && !N.enderecoEnvioValido(env.value)) return aviso('O endereço do envio automático não é válido: copiar outra vez o endereço do fluxo (começa por https://).');
+        if (lis.value.trim() && !N.enderecoEnvioValido(lis.value)) return aviso('O endereço das listas automáticas não é válido: copiar outra vez o endereço do fluxo «MML Listas» (começa por https://).');
         if (c.tablet && c.tablet !== tab.value && S.registos.some(r => !r.enviado)) return aviso('Há registos por enviar feitos como ' + c.tablet + ': enviar primeiro.');
-        S.cfg = { tablet: tab.value, n_mec: pes.value, fazenda: faz.value, envio: env.value.trim() || undefined }; await persistir(); aviso('Configuração guardada.', 'ok'); inicio();
+        const novaLis = lis.value.trim() && lis.value.trim() !== c.listas;
+        S.cfg = Object.assign({}, c, { tablet: tab.value, n_mec: pes.value, fazenda: faz.value, envio: env.value.trim() || undefined, listas: lis.value.trim() || undefined, quem_em: N.hoje() });   // D250: guarda os outros campos
+        await persistir(); aviso('Configuração guardada.', 'ok'); inicio();
+        if (novaLis) { const r = await lerListasLink(true); if (r === 'novas' || r === 'iguais') { aviso(`Listas automáticas ligadas (listas de ${dataHora(S.dados.gerado_em)}).`, 'ok'); if (emInicio) inicio(); } }
       }),
       h('h2', {}, 'Dados (listas e stock)'),
       h('div', { class: 'cartao' }, h('div', { class: 't' }, `Dados de ${String(S.dados.gerado_em).slice(0, 16).replace('T', ' ')}`),
@@ -789,6 +866,7 @@
 
   // ------------------------------------------------------------ fluxos guiados (Biopot em 3 passos e biofertilizante): usam a mesma gravação da «Outra atividade»
   // Cada bloco é uma linha de movimento. doStock = escolher entre o que há em stock (com ou sem lote de produção, em qualquer local).
+  const ultimoGuiado = {};   // D239: a data e o local do último registo de cada ecrã guiado, para o seguinte
   function guiado(cfg) {
     marcar(cfg.chave);
     const maqs = cfg.maquina ? Object.values(I.equip).filter(cfg.maquina) : [];
@@ -798,6 +876,8 @@
       nt: cfg.tabuleiros ? inp('number', '', { step: '1', placeholder: 'n.º de tabuleiros' }) : null,
       tl: cfg.tabuleiros ? inp('number', '6', { step: '1' }) : null, tc: cfg.tabuleiros ? inp('number', '8', { step: '1' }) : null };
     if (c.eq && maqs.length === 1) c.eq.value = maqs[0].Equipamento_ID;
+    const ult = ultimoGuiado[cfg.chave];
+    if (ult) { c.data.value = ult.data; if ([...c.lote.options].some(o => o.value === ult.lote)) c.lote.value = ult.lote; }
     const horas = h('div', { class: 'mut' });
     c.hi.onchange = c.hf.onchange = () => { const x = N.horasEntre(c.hi.value, c.hf.value); horas.textContent = x == null ? (c.hi.value && c.hf.value ? 'A hora de fim tem de ser depois da de início.' : '') : `Horas de trabalho: ${N.fmt(x, 1)} h`; };
     const semStock = [];
@@ -859,9 +939,11 @@
         });
         const principal = blocos.find(r => r.b.principal && valorBloco(r));
         const medicoes = c.nt && N.num(c.nt.value) > 0 ? [{ parametro: 'VIV_N_TABULEIROS', valor: c.nt.value }, { parametro: 'VIV_ALVEOLOS', valor: N.num(c.tl.value) * N.num(c.tc.value) }].filter(m => I.param[m.parametro] && N.num(m.valor) > 0) : [];
-        return N.atividade({ atividade: cfg.atividade, ecra_proprio: !!cfg.ecraProprio, data: c.data.value, lote: c.lote.value, obs: [cfg.passo, ap, c.obs.value].filter(Boolean).join('. '), movimentos, medicoes,
+        const feito = N.atividade({ atividade: cfg.atividade, ecra_proprio: !!cfg.ecraProprio, data: c.data.value, lote: c.lote.value, obs: [cfg.passo, ap, c.obs.value].filter(Boolean).join('. '), movimentos, medicoes,
           hora_ini: c.hi.value, hora_fim: c.hf.value, quantidade: principal ? principal.q.value : '',
           maquinas: c.eq && c.eq.value ? [{ equipamento: c.eq.value, operador: c.op.value, horas: N.horasEntre(c.hi.value, c.hf.value) }] : [] });
+        ultimoGuiado[cfg.chave] = { data: c.data.value, lote: c.lote.value };
+        return feito;
       }, () => cfg.volta())));
   }
   const tipoItem = (...ts) => i => ts.includes(i.Item_Tipo_ID);
@@ -894,7 +976,7 @@
   function sementeira() {
     guiado({ chave: 'sementeira', passo: 'Passo ③ Sementeira', titulo: 'Sementeira', atividade: 'VIV-01', lotes: ['EST', 'VIV'], loteDefeito: 'EST-001', rotuloLote: 'Estufa onde ficam as mudas', volta: sementeira,
       tabuleiros: true,
-      info: 'Os tubos vão para os tabuleiros e recebem as sementes; nasce um lote de mudas. O lote das sementes liga a árvore-mãe à muda: escolher sempre o certo.',
+      info: 'Os tubos vão para os tabuleiros e recebem as sementes; nasce um lote de mudas. O lote das sementes liga a árvore-mãe à muda e passa-lhe o tipo (ex.: Forasteiro): escolher sempre o certo. Lotes diferentes podem partilhar o tabuleiro, cada um nas suas filas marcadas (pauzinho com o código da etiqueta); faz-se um registo por lote de sementes.',
       blocos: [{ rotulo: 'Sementes usadas', tipo: 'CONSUMO', filtro: tipoItem('SEM'), doStock: true },
         { rotulo: 'Tubos usados', tipo: 'CONSUMO', filtro: i => i.Item_ID === 'SEMI-003', doStock: true, porTabuleiro: true, nota: 'Escolher de onde saíram os tubos (normalmente a zona industrial).' },
         { rotulo: 'Mudas (lote novo)', tipo: 'PRODUCAO', filtro: i => i.Item_Tipo_ID === 'MUD' && !/enxertad/i.test(i.Nome), porTabuleiro: true, mesmaEspecieDe: 0, principal: true, nota: 'Uma muda por tubo semeado.' }] });
@@ -967,7 +1049,7 @@
   }
   function semearEstufa() {
     guiado({ chave: 'semearEstufa', titulo: 'Semear na estufa', atividade: 'VIV-01', lotes: ['EST', 'VIV'], loteDefeito: 'EST-001', rotuloLote: 'Estufa ou viveiro onde ficam as mudas', volta: semearEstufa,
-      semStockCofre: true, info: 'Em saco ou em canteiro. As sementes saem do cofre; nasce um lote de mudas na estufa. Mudas = n.º de sacos ou de lugares semeados.',
+      semStockCofre: true, info: 'Em saco ou em canteiro. As sementes saem do cofre; nasce um lote de mudas na estufa, com o tipo das sementes (ex.: Forasteiro). Mudas = n.º de sacos ou de lugares semeados. Um registo por lote de sementes; lotes diferentes em filas marcadas.',
       blocos: [{ rotulo: 'Sementes usadas', tipo: 'CONSUMO', filtro: tipoItem('SEM'), doStock: true },
         { rotulo: 'Sacos usados', tipo: 'CONSUMO', filtro: i => i.Item_ID === 'MAT-PRO-001', doStock: true, opc: true },
         { rotulo: 'Mudas (lote novo)', tipo: 'PRODUCAO', filtro: i => i.Item_Tipo_ID === 'MUD' && !/enxertad/i.test(i.Nome), mesmaEspecieDe: 0, principal: true }] });
@@ -1028,6 +1110,130 @@
       btn('Guardar garfos recebidos', () => registar(() => N.garfos({ data: c.data.value, lote: c.lote.value, variedade: c.vari.value, qtd: c.q.value, fornecedor: c.forn.value,
         doc_tipo: c.dt.value, doc_numero: c.dn.value, obs: c.obs.value }), garfos)));
   }
+
+  // ------------------------------------------------------------ receber material e ferramentas (D245)
+  // Os campos de cada linha existem sempre (escondidos quando não se aplicam): a edição repõe-nos pela ordem do ecrã.
+  function material() {
+    marcar('material');
+    const O = N.ORIGENS_MATERIAL, arts = N.artigosMaterial(), unids = S.dados.tabelas.Unidade_Medida.map(u => [u.Unidade_ID, u.Unidade_ID]);
+    const optsArt = arts.map(i => [i.Item_ID, N.semCodigo(i.Item_ID) ? `➕ ${i.Nome}` : `${i.Nome} (${i.Item_ID})`, (I.itemTipo[i.Item_Tipo_ID] || {}).Nome_App || i.Item_Tipo_ID]);
+    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), arm: selLote(['ARM'], null, 'Escolher…'), ori: sel(Object.entries(O).map(([k, o]) => [k, o.nome]), 'interna'),
+      forn: inp('text', ''), dt: sel([], null), dn: inp('text', '', { placeholder: 'n.º impresso' }), ne: inp('text', '', { placeholder: 'opcional: NE do SAP ou FP_0038' }), obs: h('textarea', {}) };
+    const linhas = [], caixa = h('div', {});
+    const cxForn = campo('Fornecedor', c.forn), cxNe = campo('N.º da NE ou da requisição (FP)', c.ne, 'opcional: o escritório marca o pedido entregue'), tDoc = h('h2', {}, '');
+    function vis() {
+      const o = O[c.ori.value];
+      cxForn.querySelector('label').firstChild.textContent = o.quem;
+      const docs = S.dados.tabelas.Documento_Tipo.filter(t => o.docs.includes(t.Documento_Tipo_ID)), ant = c.dt.value;
+      c.dt.replaceChildren(...docs.map(t => h('option', { value: t.Documento_Tipo_ID }, t.Nome)));
+      if (o.docs.includes(ant)) c.dt.value = ant;
+      tDoc.textContent = o.obrig ? 'Guia ou fatura (obrigatório)' : 'Fatura (se houver)';
+      cxNe.hidden = c.ori.value === 'avulsa';
+    }
+    function maisLinha() {
+      const l = { art: sel(optsArt, null, 'Escolher o artigo…'), q: inp('number', '', { placeholder: 'chegou' }), u: sel(unids, 'un'), qd: inp('number', '', { placeholder: 'opcional' }),
+        d: inp('text', '', { placeholder: 'o que é, como vem na guia' }), sap: inp('text', '', { placeholder: 'opcional' }) };
+      const cxD = campo('O que é (artigo sem código)', l.d);
+      l.art.onchange = () => {
+        const sc = N.semCodigo(l.art.value), it = I.item[l.art.value];
+        cxD.hidden = !sc; l.u.disabled = !sc;
+        if (!sc && it) l.u.value = it.Unidade_ID; else if (sc && !l.u.value) l.u.value = 'un';
+      };
+      linhas.push(l);
+      caixa.append(h('div', { class: 'cartao' }, h('div', { class: 't' }, `Artigo ${linhas.length}`), campo('Artigo', l.art, 'se não estiver na lista, escolher o «➕ … sem código» do tipo'), cxD,
+        h('div', { class: 'tres' }, campo('Quantidade que chegou', l.q), campo('Unidade', l.u), campo('Quantidade na guia', l.qd, 'só se for diferente')),
+        campo('Código SAP', l.sap, 'opcional')));
+      l.art.onchange();
+    }
+    c.ori.onchange = vis;
+    const dados = () => ({ data: c.data.value, armazem: c.arm.value, origem: c.ori.value, fornecedor: c.forn.value, doc_tipo: c.dt.value, doc_numero: c.dn.value, ne: c.ne.value,
+      obs: c.obs.value, linhas: linhas.map(l => ({ item: l.art.value, qtd: l.q.value, unidade: l.u.value, qtd_doc: l.qd.value, descricao: l.d.value, sap: l.sap.value })) });
+    maisLinha();
+    ecra('Receber material', h('div', { class: 'info' }, 'Material e ferramentas que chegam ao armazém: compra no SAP, guia interna ou compra avulsa. Uma linha por artigo. '
+      + 'Se o artigo não estiver na lista, escolher o «➕ … sem código» do tipo e escrever o que é: o escritório dá-lhe o código.'),
+      h('div', { class: 'dois' }, campo('Data', c.data), campo('Armazém', c.arm)), campo('De onde vem', c.ori), cxForn,
+      tDoc, h('div', { class: 'dois' }, campo('Documento', c.dt), campo('Número', c.dn)), cxNe,
+      h('h2', {}, 'O que chegou'), caixa, h('button', { class: 'btn sec peq', type: 'button', onclick: maisLinha }, '+ outro artigo'),
+      campo('Observações', c.obs),
+      btn('Guardar material recebido', () => registarComAlerta(() => N.alertaMaterial(dados()), c.obs, () => N.receberMaterial(dados()), material)));
+    vis();
+  }
+  // ------------------------------------------------------------ pedir material (D246)
+  // Os campos de cada linha existem sempre (escondidos quando não se aplicam): a edição repõe-nos pela ordem do ecrã.
+  function pedirMaterial() {
+    marcar('pedirMaterial');
+    const arts = N.artigosMaterial().filter(i => !N.semCodigo(i.Item_ID)), unids = S.dados.tabelas.Unidade_Medida.map(u => [u.Unidade_ID, u.Unidade_ID]);
+    const optsArt = arts.map(i => [i.Item_ID, `${i.Nome} (${i.Item_ID})`, (I.itemTipo[i.Item_Tipo_ID] || {}).Nome_App || i.Item_Tipo_ID]);
+    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(null, null, 'Escolher…'), eq: selEquip(null, '— nenhuma (não é para uma máquina)'),
+      uso: inp('text', '', { placeholder: 'opcional: para que é' }), obs: h('textarea', {}) };
+    const linhas = [], caixa = h('div', {});
+    function maisLinha() {
+      const l = { art: sel(optsArt, null, '➕ Não está na lista (escrever)'), d: inp('text', '', { placeholder: 'o que é preciso' }), q: inp('number', ''), u: sel(unids, 'un'),
+        ref: inp('text', '', { placeholder: 'opcional' }), marca: inp('text', '', { placeholder: 'opcional' }) };
+      const cxD = campo('O que é', l.d, 'nome, medida, modelo');
+      l.art.onchange = () => { const it = I.item[l.art.value]; cxD.hidden = !!it; l.u.disabled = !!it; if (it) l.u.value = it.Unidade_ID; };
+      linhas.push(l);
+      caixa.append(h('div', { class: 'cartao' }, h('div', { class: 't' }, `Artigo ${linhas.length}`), campo('Artigo', l.art, 'se não estiver na lista, deixar «➕» e escrever o que é'), cxD,
+        h('div', { class: 'dois' }, campo('Quantidade', l.q), campo('Unidade', l.u)),
+        h('div', { class: 'dois' }, campo('Referência', l.ref, 'opcional'), campo('Marca', l.marca, 'opcional'))));
+      l.art.onchange();
+    }
+    // editar (D169): o pedido mantém o número que já tinha (como as guias)
+    const dados = () => ({ numero: edicao && edicao.ret.registo.tipo === 'pedido_material' ? edicao.ret.registo.codigo : '', data: c.data.value, lote: c.lote.value, equip: c.eq.value, uso: c.uso.value, obs: c.obs.value,
+      linhas: linhas.map(l => ({ item: l.art.value, descricao: l.d.value, qtd: l.q.value, unidade: l.u.value, referencia: l.ref.value, marca: l.marca.value })) });
+    maisLinha();
+    ecra('Pedir material', h('div', { class: 'info' }, 'Material, peças ou ferramentas que fazem falta. O pedido vai para o escritório na sincronização; '
+      + 'o Luís trata da requisição e o estado aparece em «Pedidos de material». Uma linha por artigo.'),
+      h('div', { class: 'dois' }, campo('Data', c.data), campo('Onde é preciso', c.lote)),
+      campo('Para que máquina', c.eq, 'opcional'), campo('Para que é', c.uso, 'opcional'),
+      h('h2', {}, 'O que é preciso'), caixa, h('button', { class: 'btn sec peq', type: 'button', onclick: maisLinha }, '+ outro artigo'),
+      campo('Observações', c.obs),
+      btn('Enviar pedido', () => registar(() => N.pedirMaterial(dados()), pedirMaterial)));
+  }
+  // ------------------------------------------------------------ problemas e pedidos em aberto (D246)
+  // D248: avarias e pedidos de material em ecrãs separados (o mesmo seguimento por baixo)
+  function avariasAbertas(filtro) { return listaSeg('AV', filtro); }
+  function pedidosAbertos(filtro) { return listaSeg('RQ', filtro); }
+  function listaSeg(K, filtro) {
+    marcar(K === 'AV' ? 'avariasAbertas' : 'pedidosAbertos', filtro || null);
+    const seg = N.seguimento(), F = seg.fechados || {}, ver = filtro || 'abertos', voltar = x => listaSeg(K, x);
+    const porEnviar = id => S.registos.some(r => r.tipo === 'seguimento' && !(S.dados.eventos_recentes || []).includes(r.tabelas.Evento[0].Evento_GUID)
+      && String(r.tabelas.Evento[0].Documento_Ref).startsWith(id + ' '));
+    const grupo = (lista, k) => {
+      const m = new Map();
+      for (const l of lista || []) { if (!m.has(l.id)) m.set(l.id, []); m.get(l.id).push(l); }
+      return [...m.entries()].map(([id, ls]) => ({ id, k, ls, aberto: ls.some(l => !(F[k] || []).includes(l.estado)) }))
+        .filter(g => ver === 'todos' || g.aberto).sort((a, b) => String(b.ls[0].data).localeCompare(String(a.ls[0].data)));
+    };
+    const cartaoG = g => {
+      const l0 = g.ls[0], estados = [...new Set(g.ls.map(l => l.estado))].join(' / ');
+      const titulo = g.k === 'AV' ? `${l0.objeto}` : g.ls.map(l => `${N.fmt(N.num(l.qtd) || 0, 3)} ${l.unidade || ''} ${l.descricao}`.trim()).slice(0, 3).join(' · ') + (g.ls.length > 3 ? ` (+${g.ls.length - 3})` : '');
+      const sub = [g.id, l0.fp || l0.pm || l0.evt || '', g.k === 'AV' ? l0.local : '', `desde ${N.dataCurta ? N.dataCurta(l0.data) : l0.data}`].filter(Boolean).join(' · ');
+      return h('div', { class: 'cartao', onclick: () => mudarSeg(g) }, h('div', { class: 't' }, titulo),
+        h('div', { class: 's' }, sub), h('div', { class: 's' }, h('b', {}, estados), porEnviar(g.id) ? ' · ⏳ mudança por sincronizar' : ''));
+    };
+    const gs = K === 'AV' ? grupo(seg.avarias, 'AV') : grupo(seg.requisicoes, 'RQ');
+    ecra(K === 'AV' ? 'Avarias em aberto' : 'Pedidos de material', h('div', { class: 'info' }, seg.gerado_em ? `Estado no escritório em ${String(seg.gerado_em).replace('T', ' ').slice(0, 16)}. `
+      + 'Tocar num cartão para mudar o estado ou deixar um comentário; a mudança segue na sincronização.' : 'Ainda não há dados do seguimento: sincronizar primeiro.'),
+      h('div', { class: 'dois' }, btn(ver === 'abertos' ? '✔ Em aberto' : 'Em aberto', () => voltar('abertos'), ver === 'abertos' ? '' : 'sec'),
+        btn(ver === 'todos' ? '✔ Também os fechados (30 dias)' : 'Também os fechados (30 dias)', () => voltar('todos'), ver === 'todos' ? '' : 'sec')),
+      h('h2', {}, `${K === 'AV' ? 'Problemas reportados' : 'Pedidos'} (${gs.length})`), gs.length ? gs.map(cartaoG) : h('div', { class: 's' }, 'Nenhum.'),
+      btn(K === 'AV' ? 'Reportar problema novo' : 'Pedir material', K === 'AV' ? () => atividade('MNT-04') : () => pedirMaterial(), 'sec'),
+      btn('Início', inicio, 'sec'));
+  }
+  function mudarSeg(g) {
+    marcar('mudarSeg', g.id);   // fora do ABRIR: uma mudança de estado não se edita (apagar e registar de novo)
+    const seg = N.seguimento(), opc = ((seg.da_app || {})[g.k] || []).map(e => [e, e]);
+    const chk = g.ls.map(l => ({ l, c: h('input', { type: 'checkbox', style: 'width:auto;min-height:0', checked: !(seg.fechados[g.k] || []).includes(l.estado) }) }));
+    const c = { novo: sel(opc, null, '— só comentário'), com: h('textarea', {}) };
+    ecra(g.id, h('div', { class: 'info' }, g.k === 'AV' ? `${g.ls[0].objeto} · ${g.ls[0].local}` : (g.ls[0].fp || g.ls[0].pm || '')),
+      h('h2', {}, g.k === 'AV' ? 'Problema' : 'Linhas'),
+      chk.map(({ l, c: x }) => h('label', { class: 'cartao' }, x, ` ${g.k === 'AV' ? l.descricao : `${N.fmt(N.num(l.qtd) || 0, 3)} ${l.unidade || ''} ${l.descricao}`} · `, h('b', {}, l.estado))),
+      campo('Estado novo', c.novo, 'opcional'), campo('Comentário', c.com, 'obrigatório para anular'),
+      btn('Guardar', () => registar(() => N.mudarSeguimento({ id: g.id, linhas: chk.filter(x => x.c.checked).map(x => String(x.l.linha)), novo: c.novo.value,
+        comentario: c.com.value, lote: g.ls[0].lote }), () => listaSeg(g.k))),
+      btn('Voltar', () => listaSeg(g.k), 'sec'));
+  }
   function enxertia() {
     marcar('enxertia');
     const bat = N.batches(), tipo = s => (I.item[s.Item_ID] || {}).Item_Tipo_ID;
@@ -1038,8 +1244,25 @@
       gr: sel(opc(gr), null, gr.length ? 'Escolher os garfos…' : 'Não há garfos em stock: registar primeiro «Garfos recebidos»'), n: inp('number', '', { placeholder: 'plantas enxertadas' }),
       gu: inp('number', '', { placeholder: 'garfos usados' }), gp: inp('number', '', { placeholder: 'garfos estragados' }), obs: h('textarea', {}) };
     const divide = v => { const [b, l] = String(v).split('|'); return { b: b || '', l: l || '' }; };
-    ecra('Enxertia', h('div', { class: 'info' }, 'A muda no pote é o porta-enxerto (dá a raiz). O garfo é o ramo que se lhe junta (dá a variedade e o fruto). Ficam as duas origens registadas.'),
-      campo('Data', c.data), campo('Onde se enxertou', c.lote), campo('Mudas usadas como porta-enxerto', c.pe), campo('Garfos usados', c.gr),
+    // D239: o tipo do porta-enxerto (Forasteiro, Trinitário, Criollo ou genérico) escolhe-se primeiro, só entre os que há em stock
+    c.tipo = sel([], null, 'Todos os tipos');
+    const espGarfo = () => (I.item[(bat[divide(c.gr.value).b] || {}).Item_ID] || {}).Especie_ID || ((I.item[(gr[0] || {}).Item_ID] || {}).Especie_ID) || '';
+    const tipos = () => {
+      const esp = espGarfo(), antes = c.tipo.value, ts = N.tiposPortaEnxerto(esp);
+      c.tipo.replaceChildren(h('option', { value: '*' }, 'Todos os tipos'), ...ts.map(t => h('option', { value: t.v || '-' }, `${t.nome} · ${N.fmt(t.qtd)} mudas`)));
+      c.tipo.value = [...c.tipo.options].some(o => o.value === antes) ? antes : '*';
+      filtrar();
+    };
+    const filtrar = () => {
+      const esp = espGarfo(), v = c.tipo.value, antes = c.pe.value;
+      const ok = pe.filter(s => (!esp || (I.item[s.Item_ID] || {}).Especie_ID === esp) && (v === '*' || ((bat[s.Batch_GUID] || {}).Variedade_ID || '-') === v));
+      c.pe.replaceChildren(h('option', { value: '' }, ok.length ? 'Escolher as mudas…' : 'Não há mudas deste tipo em stock'), ...opc(ok).map(([val, t]) => h('option', { value: val }, t)));
+      if (ok.some(s => `${s.Batch_GUID}|${s.Lote_ID}` === antes)) c.pe.value = antes;
+    };
+    c.tipo.onchange = filtrar; c.gr.onchange = tipos; tipos();
+    ecra('Enxertia', h('div', { class: 'info' }, 'A muda no pote é o porta-enxerto (dá a raiz). O garfo é o ramo que se lhe junta (dá a variedade e o fruto). Ficam as duas origens registadas: a planta enxertada fica, por exemplo, «CCN51 sobre Forasteiro».'),
+      campo('Data', c.data), campo('Onde se enxertou', c.lote), campo('Garfos usados', c.gr),
+      campo('Tipo do porta-enxerto', c.tipo, 'só os tipos que há em stock; «genérico» = mudas de cacau sem tipo conhecido'), campo('Mudas usadas como porta-enxerto', c.pe),
       h('div', { class: 'dois' }, campo('Plantas enxertadas', c.n), campo('Garfos usados (un)', c.gu)), campo('Garfos estragados (se houve)', c.gp), campo('Observações', c.obs),
       btn('Guardar enxertia', () => registar(() => { const p = divide(c.pe.value), g = divide(c.gr.value);
         return N.enxertia({ data: c.data.value, lote: c.lote.value, porta_batch: p.b, porta_lote: p.l, garfo_batch: g.b, garfo_lote: g.l, enxertados: c.n.value, garfos_usados: c.gu.value,
@@ -1116,14 +1339,14 @@
     const tipoNome = Object.fromEntries((S.dados.tabelas.Equipa_Tipo || []).map(t => [t.Equipa_Tipo_ID, t.Nome || t.Equipa_Tipo_ID]));
     const a = sel(ats.map(x => [x.Atividade_ID, `${x.Nome_App || x.Nome}`, tipoNome[x.Equipa_Tipo_ID] || x.Equipa_Tipo_ID]), null, 'Escolher…'), corpo = h('div', {});
     a.onchange = () => formAtividade(I.ativ[a.value], corpo);
-    ecra('Outra atividade', campo('Atividade', a), h('div', { class: 'mut' }, 'Plantação e sementeira no lote: no botão «Mudas» (D214). Enxertia: no botão «Enxertia».'), corpo);
+    ecra(pre === 'MNT-04' ? 'Reportar problema' : 'Outra atividade', campo('Atividade', a), h('div', { class: 'mut' }, 'Plantação e sementeira no lote: no botão «Mudas» (D214). Enxertia: no botão «Enxertia».'), corpo);
     if (typeof pre === 'string' && I.ativ[pre]) { a.value = pre; a.onchange(); }   // ex.: Inventário biológico › Árvores = CAM-08
   }
   function formAtividade(at, corpo) {
     if (!at) return corpo.replaceChildren();
     const tipos = String(at.Lote_Tipos_Permitidos || '').split(',').filter(Boolean);
     const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(tipos.length ? tipos : null), eq: sel(S.dados.tabelas.Equipa.map(e => [e.Equipa_ID, `${e.Equipa_ID} · ${e.Nome || ''}`]), null, '—'), q: inp('number'),
-      nt: inp('number', '', { step: '1' }), hi: inp('time'), hf: inp('time'), obs: h('textarea', {}), oc: h('textarea', {}), octipo: sel(S.dados.tabelas.Ocorrencia_Tipo.map(o => [o.Ocorrencia_Tipo_ID, o.Nome]), 'OUTRA'),
+      nt: inp('number', '', { step: '1' }), hi: inp('time'), hf: inp('time'), obs: h('textarea', {}), oc: h('textarea', {}), octipo: sel(S.dados.tabelas.Ocorrencia_Tipo.filter(o => !(at.Atividade_ID === 'MNT-04' && o.Ocorrencia_Tipo_ID === 'FALTA_MATERIAL')).map(o => [o.Ocorrencia_Tipo_ID, o.Nome]), 'OUTRA'),
       oceq: !at.Sec_Equipamento && at.Sec_Ocorrencia ? selEquip(null, '— nenhuma (não é uma máquina)') : null };   // D202: sem secção de máquinas, a máquina escolhe-se no próprio problema
     const movs = [], maqs = [], meds = [], dM = h('div', {}), dQ = h('div', {}), dD = h('div', {});
     const tm = N.tiposMovimento(at.Atividade_ID).filter(t => t !== 'CORRECAO');   // a correção de stock faz-se pela contagem (D165): aqui só somava
@@ -1292,6 +1515,11 @@
       if (pes.length && (nt == null || nt < pes.length)) { c.nt.value = pes.length; aviso(`O n.º de trabalhadores não pode ser menor do que as ${pes.length} pessoas escolhidas.`); }
     };
     const fts = at.Sec_Ocorrencia ? blocoFotos() : null;   // D203: fotografias do problema
+    // D246: no «Reportar problema» o estado da máquina é uma pergunta opcional, só com máquina escolhida (no fim do formulário, para a edição
+    // de um registo da app anterior repor os campos pela mesma ordem, D169); nas outras atividades fica a secção «Estado da máquina no fim»
+    const mnt04 = at.Atividade_ID === 'MNT-04' && c.oceq, estAgora = mnt04 ? sel(Object.values(I.estEquip).map(x => [x.Estado_ID, `${x.Nome} (${x.Estado_ID})`]), null, '— não sei') : null;
+    const cxAgora = mnt04 ? h('div', { hidden: true }, campo('Como está a máquina agora?', estAgora, 'opcional')) : '';
+    if (mnt04) { const vis = () => { cxAgora.hidden = !c.oceq.value || !Object.keys(I.estEquip).length; if (cxAgora.hidden) estAgora.value = ''; }; const o = c.oceq.onchange; c.oceq.onchange = () => { if (o) o(); vis(); }; vis(); }
     corpo.replaceChildren(h('div', { class: 'info' }, at.Descricao || at.Nome), AJUDA[at.Atividade_ID] ? h('div', { class: 'info' }, AJUDA[at.Atividade_ID]) : '',
       h('div', { class: 'dois' }, campo('Data', c.data), campo('Equipa', c.eq)), campo('Onde', c.lote),
       // D202: reportar um problema (MNT-04) não é um trabalho: sem quantidade, pessoas nem horas
@@ -1300,12 +1528,13 @@
         dG,
         h('div', { class: 'dois' }, campo('Hora de início', c.hi), campo('Hora de fim', c.hf))]),
       ...sec(tm.length ? at.Sec_Movimento : '', 'Materiais e produtos', dM, maisMov, '+ material ou produto'), ...sec(at.Sec_Equipamento, 'Máquinas', dQ, maisMaq, '+ máquina'),
-      ...sec(at.Sec_Estado_Equip, 'Estado da máquina no fim', dE, maisEst, '+ estado de outra máquina'),
+      ...sec(mnt04 ? '' : at.Sec_Estado_Equip, 'Estado da máquina no fim', dE, maisEst, '+ estado de outra máquina'),
       ...sec(at.Sec_Medicao, 'Medições', dD, maisMed, '+ medição'),
       ...sec(at.Sec_Estado_Arvore, 'Estado das árvores', dA, maisArv, '+ árvore'),
       ...(at.Sec_Ocorrencia ? [h('h2', {}, at.Sec_Ocorrencia === 'O' ? 'Problema ou avaria (obrigatório)' : 'Problema ou avaria (se houve)'), c.octipo,
         c.oceq ? h('div', { style: 'margin-top:8px' }, campo('Máquina ou equipamento', c.oceq, 'se for o caso')) : '',
         h('div', { style: 'margin-top:8px' }, campo(at.Atividade_ID === 'MNT-04' ? 'O que se passa e onde exatamente' : 'Descrição', c.oc)), ...(fts ? fts.elementos : [])] : []), campo('Observações', c.obs),
+      cxAgora,
       btn('Guardar registo', () => registarComAlerta(() => [N.alertaPessoas(c.nt.value, pes.length),
         at.Atividade_ID === 'MNT-04' && fts && !fts.fotos.length ? 'Sem fotografias: uma fotografia do problema ajuda quem o vai resolver. Pode guardar assim.' : ''].filter(Boolean).join(' '),
       c.obs, () => N.atividade({ atividade: at.Atividade_ID, data: c.data.value, lote: c.lote.value, equipa: c.eq.value, quantidade: c.q.value, n_trab: c.nt.value, hora_ini: c.hi.value, pessoas: pes.slice(),
@@ -1313,7 +1542,8 @@
         quadrados: [...escolhidos], ciclo_novo: !!(chkCiclo && chkCiclo.checked),
         hora_fim: c.hf.value, obs: c.obs.value, movimentos: movs.map(r => ({ tipo: r.tipo.value, item: r.item.value, batch: r.batch.value, qtd: r.q.value, obs: ['PERDA', 'ABATE'].includes(r.tipo.value) ? r.obs.value : '' })),
         maquinas: maqs.map(r => ({ equipamento: r.e.value, operador: r.op.value, horas: r.hrs.value, contador: r.cont.value })), medicoes: meds.map(r => ({ parametro: r.p.value, valor: r.v.value, especie: r.e.value })),
-        estados_equip: ests.map(r => ({ equipamento: r.e.value || (maqs[0] ? maqs[0].e.value : ''), valor: r.v.value })),
+        estados_equip: mnt04 ? (c.oceq.value && estAgora.value ? [{ equipamento: c.oceq.value, valor: estAgora.value }] : [])
+          : ests.map(r => ({ equipamento: r.e.value || (maqs[0] ? maqs[0].e.value : ''), valor: r.v.value })),
         estados_arvore: arvs.map(r => ({ arvore: r.a.value, atributo: r.at.value, valor: r.v ? r.v.value : '' })),
         ocorrencia: { tipo: c.octipo.value, descricao: c.oc.value, equipamento: c.oceq ? c.oceq.value : '' }, causa_nas_baixas: true }), atividade)));
   }
@@ -1381,7 +1611,7 @@
   // Editar (D169): reabre o mesmo ecrã com os valores gravados; ao gravar, o novo substitui o antigo; ao sair sem gravar, o antigo volta.
   const ABRIR = {
     entradaCofre: () => entradaCofre(), sementesArvore: () => sementesArvore(), semearEstufa: () => semearEstufa(), semearLote: () => semearLote(), plantar: () => plantar(), morreram: () => morreram(),   // D214
-    colheita: () => colheita(), guia: a => guia(a), combustivel: a => combustivel(a), ferramentas: a => ferramentas(a), garfos: () => garfos(), enxertia: () => enxertia(), mudasInv: () => mudasInv(),
+    colheita: () => colheita(), guia: a => guia(a), combustivel: a => combustivel(a), ferramentas: a => ferramentas(a), garfos: () => garfos(), material: () => material(), pedirMaterial: () => pedirMaterial(), avariasAbertas: a => avariasAbertas(a), pedidosAbertos: a => pedidosAbertos(a), enxertia: () => enxertia(), mudasInv: () => mudasInv(),
     contagem: a => contagem(a), atividade: () => atividade(), substrato: () => substrato(), tubos: () => tubos(), sementeira: () => sementeira(), biofertilizante: () => biofertilizante(),
     etapa: a => { const s = N.stockPara('PRO-02').find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O lote de produção já não está à espera desta etapa.'); etapa(s); },
     embalar: a => { const s = N.paraEmbalar(true).find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O produto já não está por embalar.'); embalar(s); },
@@ -1436,6 +1666,7 @@
         : 'O ficheiro ficou nas Transferências deste aparelho. Pô-lo na pasta MML_Sincronizacao › Enviar, no OneDrive.'),
       h('div', { class: 'info' }, 'Estes registos já não se editam nem se apagam neste aparelho. Ficam «confirmados» quando o escritório os importar e este aparelho receber as listas novas. Se o ficheiro se perder, a app avisa e deixa voltar a criá-lo, sem repetir nada.'),
       btn('Início', inicio), btn('Os meus registos', registos, 'sec'));
+    verListasLink();   // D250: com o endereço das listas, aproveita a rede para trazer as listas (e confirmações) mais recentes
   }
   // «Voltar a criar o ficheiro» (P83): os mesmos registos, com os mesmos identificadores, num ficheiro novo; o importador não grava duas vezes
   function reenviar(nomePacote) {
@@ -1467,11 +1698,17 @@
     };
     setInterval(verPasta, 5 * 60e3);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') verPasta(); });
+    const semAuto = /[?&](teste=1|ver=)/.test(location.search);   // nos testes e nas capturas não se vai à rede nem se pergunta «Quem regista»
+    if (!semAuto) {   // D250: listas pelo endereço ao abrir, ao voltar à app e de 15 em 15 min
+      setInterval(verListasLink, 15 * 60e3);
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') verListasLink(); });
+      window.addEventListener('online', verListasLink);
+    }
     if (/[?&]teste=1/.test(location.search) && S.dados) {   // verificação automática dos ecrãs (testes/test_app.py)
-      S.cfg = { tablet: 'T01', n_mec: String(S.dados.tabelas.Colaborador[0].N_Mec), fazenda: '' };
+      S.cfg = { tablet: 'T01', n_mec: String(S.dados.tabelas.Colaborador[0].N_Mec), fazenda: '', quem_em: N.hoje() };
       const res = [];
       for (const [nome, fn] of [['inicio', inicio], ['colheita', colheita], ['processamento', processamento], ['embalagem', embalagem], ['guia', guia], ['receber', receber],
-        ['combustivel-a', () => combustivel('a')], ['combustivel-e', () => combustivel('e')], ['combustivel-c', () => combustivel('c')], ['ferramentas-e', () => ferramentas('e')], ['ferramentas-d', () => ferramentas('d')], ['ferramentas-q', () => ferramentas('q')], ['atividade', atividade], ['biopot', biopot], ['substrato', substrato], ['tubos', tubos], ['sementeira', sementeira], ['enxertia', enxertia], ['garfos', garfos], ['inventario-mudas', mudasInv], ['contagem', contagem], ['contagem-armazem', () => contagem('armazem')], ['contagem-sementes', () => contagem('sementes')], ['contagem-mudas', () => contagem('mudas')], ['inventario-bio', inventarioBio], ['cam08', () => atividade('CAM-08')], ['biofertilizante', biofertilizante], ['stock', stock],
+        ['combustivel-a', () => combustivel('a')], ['combustivel-e', () => combustivel('e')], ['combustivel-c', () => combustivel('c')], ['ferramentas-e', () => ferramentas('e')], ['ferramentas-d', () => ferramentas('d')], ['ferramentas-q', () => ferramentas('q')], ['atividade', atividade], ['biopot', biopot], ['substrato', substrato], ['tubos', tubos], ['sementeira', sementeira], ['enxertia', enxertia], ['garfos', garfos], ['material', material], ['pedir-material', pedirMaterial], ['avarias-abertas', () => avariasAbertas()], ['pedidos-abertos', () => pedidosAbertos()],['inventario-mudas', mudasInv], ['contagem', contagem], ['contagem-armazem', () => contagem('armazem')], ['contagem-sementes', () => contagem('sementes')], ['contagem-mudas', () => contagem('mudas')], ['inventario-bio', inventarioBio], ['cam08', () => atividade('CAM-08')], ['biofertilizante', biofertilizante], ['stock', stock],
         ['mudas', mudas], ['entrada-cofre', entradaCofre], ['sementes-arvore', sementesArvore], ['atividade-cam08', () => atividade('CAM-08')], ['atividade-bio02', () => atividade('BIO-02')], ['semear', semear], ['semear-estufa', semearEstufa], ['semear-lote', semearLote], ['carregar', () => guia('mudas')], ['plantar', plantar], ['morreram', morreram],   // D214
         ['registos', registos], ['configuracao', configuracao]]) {
         try { fn(); res.push(`${nome}:${/\[object /.test($('#ecra').textContent) ? 'ERRO [object] no ecrã' : $('#ecra').children.length}`); } catch (e) { res.push(`${nome}:ERRO ${e.message}`); }
@@ -1636,19 +1873,42 @@
       try {   // P84 (D195): a faixa da versão nova só deixa atualizar com tudo enviado e confirmado na BD
         const pe = { id: 'teste-p84', tipo: 'atividade', criado_em: N.agora(), resumo: 'P84 TESTE', enviado: false, tabelas: { Evento: [] }, atualizar: { Documento: [] } };
         versaoNova = 'TESTE'; S.registos.push(pe); mostrarFaixa();
-        const bloq = !$('#faixa').hidden && $('#faixa').textContent.includes('por enviar') && !$('#faixa button');
+        const bF = t => [...document.querySelectorAll('#faixa button')].some(b => b.textContent.includes(t));
+        const bloq = !$('#faixa').hidden && $('#faixa').textContent.includes('por enviar') && !bF('Atualizar a app') && bF('Atualizar listas') && $('#faixa').textContent.includes('Nunca apagar os dados');   // D250
         S.registos.splice(S.registos.indexOf(pe), 1); mostrarFaixa();
-        const livre = !!$('#faixa button') === N.podeAtualizar().ok;
+        const livre = bF('Atualizar a app') === N.podeAtualizar().ok;
         versaoNova = null; mostrarFaixa();
         res.push(`atualizacao:${bloq && livre && $('#faixa').hidden ? 'ok' : `ERRO bloqueada ${bloq}, livre ${livre}`}`);
       } catch (e) { res.push('atualizacao:ERRO ' + e.message); }
+      try {   // D250: «O meu dia» é o 1.º grupo (4 botões), Stock em «Armazém», Configuração em «Aparelho»; linha de estado e «A registar»
+        inicio();
+        const hs = [...document.querySelectorAll('#ecra h2')].map(x => x.textContent), grupo = t => { const h2 = [...document.querySelectorAll('#ecra h2')].find(x => x.textContent === t);
+          return h2 ? [...h2.nextElementSibling.querySelectorAll('.tile')].map(b => b.children[1].firstChild.textContent) : []; };
+        const dia = grupo('O meu dia').join(','), arm = grupo('Armazém e inventários'), apa = grupo('Aparelho').join(','), av = grupo('Avarias e manutenção').join(',');
+        const est = $('#linha-estado'), quem = $('#linha-quem');
+        const pe = { id: 'teste-d250', tipo: 'atividade', criado_em: N.agora(), resumo: 'D250 TESTE', enviado: false, app: N.VERSAO_APP,
+          tabelas: { Evento: [], Movimento: [], Batch: [], Medicao: [], Evento_Equipamento: [], Ocorrencia: [], Equipamento_Estado: [], Arvore_Estado: [], Documento: [], Documento_Linha: [] }, atualizar: { Documento: [], Documento_Linha: [] } };
+        S.registos.push(pe); inicio(); const estEnv = $('#linha-estado').textContent; S.registos.splice(S.registos.indexOf(pe), 1);
+        const erros = [hs[0] === 'O meu dia' || 'grupo 1: ' + hs[0], dia === 'Os meus registos,Atualizar listas,Outra atividade,Reportar problema' || 'o meu dia: ' + dia,
+          arm[arm.length - 1] === 'Stock' || 'stock: ' + arm.join(','), apa === 'Configuração' || 'aparelho: ' + apa, av === 'Avarias em aberto' || 'avarias: ' + av,
+          !hs.includes('Outros') || 'ainda há «Outros»', !!est && /Tudo confirmado|à espera|rejeitado|por enviar/.test(est.textContent) || 'sem linha de estado',
+          /1 registo\(s\) por enviar/.test(estEnv) || 'linha de estado com 1 por enviar: ' + estEnv,
+          !!quem && quem.textContent.includes(S.cfg.n_mec) && quem.textContent.includes('Mudar') || 'sem linha «A registar»'].filter(x => x !== true);
+        const guardado = S.cfg; S.cfg = Object.assign({}, S.cfg, { quem_em: '2000-01-01' }); inicio();
+        const perguntou = $('#ecra').textContent.includes('Quem regista hoje neste aparelho?') && $('#ecra select').value === String(guardado.n_mec);
+        S.cfg = guardado; configuracao();
+        const cfgOk = [...document.querySelectorAll('#ecra label')].some(l => l.textContent.startsWith('Listas automáticas (endereço)'));
+        if (!perguntou) erros.push('pergunta diária não apareceu com a pessoa de ontem'); if (!cfgOk) erros.push('Configuração sem «Listas automáticas»');
+        res.push(`inicio-10c:${erros.length ? 'ERRO ' + erros.join('; ') : 'ok'}`);
+      } catch (e) { res.push('inicio-10c:ERRO ' + e.message); }
       document.title = 'MML-TESTE ' + res.join(' | ');
       return;
     }
     const ver = (location.search.match(/[?&]ver=(\w+)/) || [])[1];   // só para capturas de ecrã nos testes: ?ver=colheita
-    if (ver && S.dados) { S.cfg = S.cfg || { tablet: 'T01', n_mec: String(S.dados.tabelas.Colaborador[0].N_Mec), fazenda: 'CDBC' }; return ({ inicio, colheita, guia, combustivel, embalagem, processamento, stock, biopot, substrato, tubos, sementeira, registos }[ver] || inicio)(); }
+    if (ver && S.dados) { S.cfg = Object.assign(S.cfg || { tablet: 'T01', n_mec: String(S.dados.tabelas.Colaborador[0].N_Mec), fazenda: 'CDBC' }, { quem_em: N.hoje() }); return ({ inicio, colheita, guia, combustivel, embalagem, processamento, stock, biopot, substrato, tubos, sementeira, registos }[ver] || inicio)(); }
     inicio();
     if (novos) aviso(`Listas atualizadas (dados de ${String(S.dados.gerado_em).slice(0, 16).replace('T', ' ')}).`, 'ok');
+    verListasLink();
     if (BDL.semDisco) aviso('Atenção: este browser não está a deixar guardar no aparelho. Os registos perdem-se ao fechar. Usar o Chrome normal (não a janela anónima).');
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     ligarAtualizacoes();
@@ -1664,7 +1924,9 @@
     f.hidden = false;
     f.replaceChildren(h('b', {}, `Há uma versão nova da app (${versaoNova}). `),
       ...(p.ok ? [h('span', {}, 'Está tudo confirmado na BD: pode atualizar-se agora.'), btn('Atualizar a app', atualizarApp)]
-        : [h('span', {}, `Atualiza-se quando todos os registos estiverem enviados e confirmados na BD (faltam: ${falta.join(', ')}).`)]));
+        : [h('span', {}, `Atualiza-se quando todos os registos estiverem enviados e confirmados na BD (faltam: ${falta.join(', ')}).`),
+          h('div', {}, btn('🔄 Atualizar listas', atualizarListas, 'sec peq'), h('small', {}, ' é isto que traz a confirmação. ')),
+          h('div', { class: 'faixa-nunca' }, 'Nunca apagar os dados da página nem desinstalar a app: os registos por enviar perdem-se.')]));
   }
   function atualizarApp() {
     const c = navigator.serviceWorker && navigator.serviceWorker.controller;
@@ -1681,8 +1943,11 @@
       if (m.tipo === 'ativada') location.reload();
     });
     sw.addEventListener('controllerchange', perguntar);   // um service worker novo tomou conta: pode trazer versão nova
+    const procurar = () => sw.getRegistration().then(reg => reg && reg.update()).then(perguntar).catch(() => {});   // D250: ao voltar à app e de 30 em 30 min
     sw.register('sw.js', { updateViaCache: 'none' }).then(reg => reg.update()).catch(() => {});
     sw.ready.then(perguntar);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') procurar(); });
+    setInterval(procurar, 30 * 60e3);
   }
   window.addEventListener('error', e => aviso('Erro: ' + e.message));
   arrancar();

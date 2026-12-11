@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-07a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-10c';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -159,7 +159,34 @@
   N.rotuloStock = function (s, bat) {
     const b = (bat || N.batches())[s.Batch_GUID], it = I.item[s.Item_ID] || {};
     const cod = b ? (b.Codigo_Externo || b.Batch_Codigo) : '';
-    return `${cod ? cod + ' · ' : ''}${it.Nome || s.Item_ID} · ${N.fmt(s.Qtd, 3)} ${it.Unidade_ID || ''} · em ${s.Lote_ID}`;
+    const tipo = N.tipoDoLote(b, it);
+    return `${cod ? cod + ' · ' : ''}${it.Nome || s.Item_ID}${tipo ? ' · ' + tipo : ''} · ${N.fmt(s.Qtd, 3)} ${it.Unidade_ID || ''} · em ${s.Lote_ID}`;
+  };
+  // D239: tipo de cacau (ou de outra espécie com tipos) de um lote de sementes ou de mudas: o da Variedade; sem ela, «genérico».
+  // Nas mudas enxertadas: «CCN51 sobre Forasteiro» (o porta-enxerto vem da genealogia: Batch.Sobre_Variedade_ID, ou o lote consumido no registo local)
+  N.nomeVariedade = v => (v && I.vari[v] ? I.vari[v].Nome_Oficial : '');
+  N.tipoDoLote = function (b, it) {
+    it = it || (b && I.item[b.Item_ID]) || {};
+    if (!b || !['SEM', 'MUD'].includes(it.Item_Tipo_ID) || !N.temVariedades(it.Especie_ID)) return '';
+    const v = N.nomeVariedade(b.Variedade_ID) || 'genérico';
+    if (!/enxertad/i.test(it.Nome || '')) return v;
+    const sobre = b.Sobre_Variedade_ID != null ? b.Sobre_Variedade_ID : N.porta(b) || '';   // porta-enxerto sem tipo conhecido = genérico
+    return `${v} sobre ${N.nomeVariedade(sobre) || 'genérico'}`;
+  };
+  N.porta = function (b) {   // variedade do porta-enxerto de um lote enxertado feito neste aparelho ('' = genérico; null = não foi enxertado aqui)
+    const r = (S.registos || []).find(x => x.tabelas.Batch.some(y => y.Batch_GUID === b.Batch_GUID));
+    if (!r) return null;
+    const bat = N.batches(), m = r.tabelas.Movimento.find(x => x.Movimento_Tipo_ID === 'CONSUMO' && (I.item[x.Item_ID] || {}).Item_Tipo_ID === 'MUD');
+    return m && bat[m.Batch_GUID] ? bat[m.Batch_GUID].Variedade_ID || '' : null;
+  };
+  // D239: um lote novo de mudas herda o tipo das sementes (ou mudas) da mesma espécie de onde saiu, se for um só; tipos misturados ou sem tipo = genérico
+  N.variedadeHerdada = function (itemNovo, consumidos) {
+    const it = I.item[itemNovo] || {};
+    if (it.Item_Tipo_ID !== 'MUD' || /enxertad/i.test(it.Nome || '')) return '';
+    const bat = N.batches();
+    const vs = consumidos.map(g => bat[g]).filter(b => b && ['SEM', 'MUD'].includes((I.item[b.Item_ID] || {}).Item_Tipo_ID) && I.item[b.Item_ID].Especie_ID === it.Especie_ID)
+      .map(b => b.Variedade_ID || '');
+    return vs.length && vs.every(v => v && v === vs[0]) ? vs[0] : '';
   };
 
   // ---------------------------------------------------------------- numeração (offline: cada tablet tem a sua sequência)
@@ -738,7 +765,7 @@
   N.itensPara = (ativ, tipo) => Object.values(I.item).filter(i => I.perm.has(`${ativ}|${tipo}|${i.Item_Tipo_ID}`)).sort((a, b) => a.Nome.localeCompare(b.Nome, 'pt'));
   // atividades que o formulário genérico não consegue gravar como o validador exige: só pelo ecrã guiado
   // VIV-06: precisa das duas origens (D160). CAM-02 (D214): a plantação tem uma só porta, Mudas › Plantar (e a sementeira direta, Mudas › Semear no lote)
-  N.SO_ECRA_PROPRIO = { 'VIV-06': 'Enxertia', 'CAM-02': 'Mudas › Plantar', 'LOG-05': 'Ferramentas do dia' };   // D234
+  N.SO_ECRA_PROPRIO = { 'VIV-06': 'Enxertia', 'CAM-02': 'Mudas › Plantar', 'LOG-05': 'Ferramentas do dia', 'LOG-06': 'Pedir material' };   // D234, D246
   N.atividade = function (f) {
     const a = I.ativ[f.atividade];
     exigir(a, 'Falta escolher a atividade.');
@@ -812,7 +839,8 @@
       let bg = m.batch || '';
       if (rastreado && !bg && sinal > 0) {   // o lote de origem só existe se o produto nasce aqui (colheita, cuba); um derivado de outros Batches herda-o pela genealogia (N15)
         const nasceAqui = m.tipo === 'PRODUCAO' && !movs.some(x => x.batch && (Number((I.movTipo[x.tipo] || {}).Sinal) || 1) < 0);
-        bg = batch(r, ev, { Item_ID: it.Item_ID, Lote_Origem_ID: nasceAqui ? f.lote : '', Fornecedor: m.fornecedor || '' }).Batch_GUID;
+        const vari = N.variedadeHerdada(it.Item_ID, movs.filter(x => x.batch && (Number((I.movTipo[x.tipo] || {}).Sinal) || 1) < 0).map(x => x.batch));
+        bg = batch(r, ev, { Item_ID: it.Item_ID, Variedade_ID: vari, Lote_Origem_ID: nasceAqui ? f.lote : '', Fornecedor: m.fornecedor || '' }).Batch_GUID;
       }
       mov(r, ev, m.tipo, m.item, m.lote || f.lote, sinal * N.num(m.qtd), { Batch_GUID: bg, Equipamento_ID: m.equipamento || '', Observacao: m.obs || '' });
     });
@@ -868,8 +896,150 @@
     r.codigo = b.Batch_Codigo;
     return guardar(r);
   };
+  // ---------------------------------------------------------------- receber material e ferramentas (D245)
+  // Tudo o que chega ao armazém (Cabinda ou Tchiela): compra no SAP, guia interna (guia de saída do departamento fornecedor) ou compra avulsa.
+  // 1 receção = 1 evento LOG-01 com uma linha por artigo; com documento, 1 Documento com as mesmas linhas. O artigo que ainda não tem
+  // código entra como «<tipo>-999 sem código», com a descrição, a unidade e o código SAP na observação do movimento; o escritório dá-lhe
+  // o código certo (ferramentas/codificar_artigos.py) e a regra N49 avisa enquanto houver entradas por codificar.
+  N.TIPOS_MATERIAL = ['FJ', 'FO', 'MAT-INP', 'MAT-DEF', 'MAT-PRO', 'MAT-EST', 'MAT-IRR', 'MAT-SEG', 'MAT-PEC'];
+  N.ORIGENS_MATERIAL = {
+    sap: { nome: 'Compra no SAP', mov: 'COMPRA', docs: ['GS', 'FAT'], obrig: true, quem: 'Fornecedor' },
+    interna: { nome: 'Guia interna (guia de saída de outro departamento)', mov: 'RECECAO', docs: ['GS'], obrig: true, quem: 'Departamento que enviou' },
+    avulsa: { nome: 'Compra avulsa', mov: 'COMPRA', docs: ['FAT'], obrig: false, quem: 'Onde se comprou (loja, vendedor)' } };
+  N.semCodigo = id => /-999$/.test(String(id || '')) && N.TIPOS_MATERIAL.includes((I.item[id] || {}).Item_Tipo_ID);
+  N.artigosMaterial = () => Object.values(I.item).filter(i => N.TIPOS_MATERIAL.includes(i.Item_Tipo_ID) && i.Ativo !== 'N')
+    .sort((a, b) => (N.TIPOS_MATERIAL.indexOf(a.Item_Tipo_ID) - N.TIPOS_MATERIAL.indexOf(b.Item_Tipo_ID)) || (N.semCodigo(b.Item_ID) - N.semCodigo(a.Item_ID))
+      || String(a.Nome).localeCompare(String(b.Nome), 'pt'));   // por tipo; em cada tipo, o «sem código» primeiro
+  N.textoSemCodigo = (descricao, unidade, sap) => [`Sem código: ${String(descricao).trim()}`, unidade, sap ? `SAP ${String(sap).trim()}` : ''].filter(Boolean).join(' · ');
+  function linhasMaterial(f) {
+    const unids = new Set((S.dados.tabelas.Unidade_Medida || []).map(u => u.Unidade_ID));
+    return (f.linhas || []).filter(l => l.item || N.num(l.qtd) || String(l.descricao || '').trim()).map((l, i) => {
+      const it = I.item[l.item], n = i + 1, q = N.num(l.qtd), qd = N.num(l.qtd_doc);
+      exigir(it && N.TIPOS_MATERIAL.includes(it.Item_Tipo_ID), `Linha ${n}: falta escolher o artigo (ou o «sem código» do tipo).`);
+      exigir(q > 0, `Linha ${n}: falta a quantidade recebida de ${it.Nome}.`);
+      exigir(qd == null || qd > 0, `Linha ${n}: a quantidade da guia tem de ser maior do que zero (ou ficar vazia).`);
+      const sc = N.semCodigo(it.Item_ID), un = sc ? (l.unidade || 'un') : it.Unidade_ID, desc = String(l.descricao || '').trim(), sap = String(l.sap || '').trim();
+      exigir(!sc || desc, `Linha ${n}: escrever o que é o artigo sem código (como vem na guia).`);
+      exigir(unids.has(un), `Linha ${n}: unidade desconhecida (${un}).`);
+      return { it, q, qd, sc, un, desc, sap };
+    });
+  }
+  // D192: a quantidade recebida diferente da da guia grava-se; o ecrã mostra o alerta antes
+  N.alertaMaterial = function (f) {
+    let ls; try { ls = linhasMaterial(f); } catch (e) { return ''; }
+    const dif = ls.filter(l => l.qd != null && Math.abs(l.qd - l.q) > EPS).map(l => `${l.sc ? l.desc : l.it.Nome}: guia ${N.fmt(l.qd, 3)}, chegou ${N.fmt(l.q, 3)} ${l.un}`);
+    return dif.length ? `A quantidade recebida não é a da guia (${dif.join('; ')}).` : '';
+  };
+  // ---------------------------------------------------------------- pedir material (D246)
+  // 1 pedido = 1 Documento PM (número da app, MML-PM-Tnn-nnnn) + 1 evento LOG-06, sem movimentos (nada mexe no stock). Cada linha: artigo da
+  // lista ou só a descrição; referência e marca na observação da linha; a máquina ou o uso na observação do documento («Para: …»).
+  // A sincronização põe-no na Entrada do quadro das requisições; o Luís escolhe o caminho (seguimento_terreno.py).
+  N.pedirMaterial = function (f) {
+    exigir(I.lote[f.lote], 'Falta o local onde o material é preciso.');
+    const unids = new Set((S.dados.tabelas.Unidade_Medida || []).map(u => u.Unidade_ID));
+    const ls = (f.linhas || []).filter(l => l.item || N.num(l.qtd) || String(l.descricao || '').trim()).map((l, i) => {
+      const it = l.item ? I.item[l.item] : null, n = i + 1, q = N.num(l.qtd), desc = String(l.descricao || '').trim();
+      exigir(!l.item || it, `Linha ${n}: artigo desconhecido.`);
+      exigir(it && !N.semCodigo(it.Item_ID) || desc, `Linha ${n}: escrever o que é preciso.`);
+      exigir(q > 0, `Linha ${n}: falta a quantidade.`);
+      const un = it && !N.semCodigo(it.Item_ID) ? it.Unidade_ID : (l.unidade || 'un');
+      exigir(unids.has(un), `Linha ${n}: unidade desconhecida (${un}).`);
+      const ref = String(l.referencia || '').trim(), marca = String(l.marca || '').trim();
+      return { it, q, un, desc: desc || it.Nome, obs: [ref ? `Ref.: ${ref}` : '', marca ? `Marca: ${marca}` : ''].filter(Boolean).join(' · ') };
+    });
+    exigir(ls.length, 'Falta pelo menos um artigo com a quantidade.');
+    exigir(!f.equip || I.equip[f.equip], 'Máquina desconhecida.');
+    const uso = String(f.uso || '').trim(), para = [f.equip ? N.nomeEquip(f.equip) : '', uso].filter(Boolean).join(' · ');
+    // editar: mantém o número do pedido (só um número deste aparelho, com o prefixo do PM)
+    const pre = (I.docTipo.PM || {}).Prefixo_Numero || 'MML-PM-', ant = String(f.numero || '').trim().toUpperCase();
+    const num = ant && ant.startsWith(pre.toUpperCase()) && new RegExp('-' + tablet() + '-\\d{4}$').test(ant) ? ant : N.proximoDocumento('PM');
+    documentoLivre('PM', num);
+    const r = novoRegisto('pedido_material', `Pedido de material ${num} · ${ls.length} artigo(s) · ${f.lote}`);
+    const d = { Documento_GUID: N.uuid(), Documento_Tipo_ID: 'PM', Numero: num, Data: f.data, Estado: 'Pedido', Finalidade: 'Interno',
+      Lote_Destino_ID: f.lote, Observacao: para ? `Para: ${para}` : '', Criado_Em: N.agora(), Criado_Por: S.cfg.n_mec || '', Dispositivo_ID: tablet() };
+    r.tabelas.Documento.push(d);
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'LOG-06', Lote_ID: f.lote, Documento_Ref: `PM ${num}`, Documento_GUID: d.Documento_GUID,
+      Observacao: [para ? `Para: ${para}` : '', f.obs].filter(Boolean).join('. ') });
+    if (f.equip) r.tabelas.Evento_Equipamento.push({ Linha_GUID: N.uuid(), Evento_GUID: ev.Evento_GUID, Equipamento_ID: f.equip });
+    ls.forEach((l, i) => r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: i + 1, Item_ID: l.it && !N.semCodigo(l.it.Item_ID) ? l.it.Item_ID : '',
+      Descricao: l.desc, Batch_GUID: '', Quantidade: l.q, Unidade_ID: l.un, Quantidade_Recebida: '', Observacao: l.obs }));
+    usarDocumento('PM', num);
+    r.codigo = num;
+    return guardar(r);
+  };
+  // ---------------------------------------------------------------- problemas e pedidos em aberto (D246)
+  // A lista vem do seguimento (S.dados.seguimento, copiado pela sincronização). Uma mudança = 1 evento GES-04: Documento_Ref «AV-… L1,2»,
+  // Observacao «Estado: <visto> → <novo>. <comentário>» (ou só o comentário). A sincronização só a aplica se o estado ainda for o que se viu.
+  N.seguimento = () => S.dados.seguimento || {};
+  N.mudarSeguimento = function (f) {
+    const seg = N.seguimento(), k = String(f.id || '').slice(0, 2), lista = k === 'AV' ? seg.avarias : seg.requisicoes;
+    const linhas = (lista || []).filter(l => l.id === f.id && (f.linhas || []).includes(String(l.linha)));
+    exigir(linhas.length, 'Escolher pelo menos uma linha.');
+    const vistos = [...new Set(linhas.map(l => l.estado))];
+    exigir(vistos.length === 1, 'As linhas escolhidas não estão no mesmo estado: mudar uma de cada vez.');
+    const visto = vistos[0], novo = String(f.novo || ''), com = String(f.comentario || '').trim();
+    exigir(novo || com, 'Escolher o estado novo ou escrever um comentário.');
+    exigir(!novo || ((seg.da_app || {})[k] || []).includes(novo), 'Esse estado muda-se no escritório.');
+    exigir(!novo || novo !== visto, `Já está «${visto}».`);
+    exigir(novo !== 'Anulada' || com, 'Para anular, escrever o motivo no comentário.');
+    const lote = I.lote[f.lote] ? f.lote : (k === 'AV' ? 'OFI-002' : 'ARM-001');
+    const ref = `${f.id} L${linhas.map(l => l.linha).join(',')}`;
+    const r = novoRegisto('seguimento', `${f.id}: ${novo ? `${visto} → ${novo}` : 'comentário'}`);
+    const ev = evento(r, { Data: N.hoje(), Atividade_ID: 'GES-04', Lote_ID: lote, Documento_Ref: ref,
+      Observacao: novo ? `Estado: ${visto} → ${novo}. ${com}`.trim() : com });
+    r.codigo = ev.Evento_Codigo; r.seg_k = k;   // seg_k: o ecrã a que se volta (D248)
+    return guardar(r);
+  };
+  // D246: o n.º do pedido que a receção refere: NE do SAP (só algarismos) ou FP da requisição (FP_0038), para a sincronização propor «Entregue»
+  N.refPedido = v => { const s = String(v || '').trim(), fp = s.match(/^FP[\s_-]*0*(\d{1,4})$/i); return !s ? '' : fp ? `FP_${pad(Number(fp[1]), 4)}` : /^\d+$/.test(s) ? `NE ${s}` : s; };
+  N.receberMaterial = function (f) {
+    const o = N.ORIGENS_MATERIAL[f.origem];
+    exigir(I.lote[f.armazem] && I.lote[f.armazem].Lote_Tipo_ID === 'ARM', 'Falta o armazém onde o material chegou.');
+    exigir(o, 'Falta a origem: compra no SAP, guia interna ou compra avulsa.');
+    const quem = String(f.fornecedor || '').trim(), dn = String(f.doc_numero || '').trim(), ne = N.refPedido(f.ne);
+    exigir(quem, `Falta: ${o.quem.toLowerCase()}.`);
+    exigir(!o.obrig || dn, f.origem === 'interna' ? 'Falta o número da guia.' : 'Falta o número da guia ou da fatura.');
+    exigir(!dn || o.docs.includes(f.doc_tipo), 'Falta o tipo do documento.');
+    if (dn) documentoLivre(f.doc_tipo, dn);
+    const ls = linhasMaterial(f);
+    exigir(ls.length, 'Falta pelo menos um artigo com a quantidade recebida.');
+    const nSc = ls.filter(l => l.sc).length;
+    const r = novoRegisto('material', `Material recebido em ${f.armazem} · ${ls.length} artigo(s)${nSc ? ` (${nSc} sem código)` : ''} · ${dn ? `${f.doc_tipo} ${dn}` : o.nome}`);
+    const obsEv = [`Origem: ${o.nome}: ${quem}`, ne, f.obs].filter(Boolean).join('. ');
+    let d = null;
+    if (dn) {
+      d = { Documento_GUID: N.uuid(), Documento_Tipo_ID: f.doc_tipo, Numero: dn, Data: f.doc_data || f.data, Estado: 'Recebido', Finalidade: 'Interno',
+        Origem_Texto: quem, Entidade: o.mov === 'COMPRA' ? quem : '', Lote_Destino_ID: f.armazem, Recebido_Por: S.cfg.n_mec || '', Recebido_Em: f.data,
+        Observacao: [ne, f.obs].filter(Boolean).join('. '), Criado_Em: N.agora(), Criado_Por: S.cfg.n_mec || '', Dispositivo_ID: tablet() };
+      r.tabelas.Documento.push(d);
+    }
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'LOG-01', Lote_ID: f.armazem, Documento_Ref: d ? `${f.doc_tipo} ${dn}` : '', Documento_GUID: d ? d.Documento_GUID : '',
+      Observacao: obsEv });
+    ls.forEach((l, i) => {
+      const obs = l.sc ? N.textoSemCodigo(l.desc, l.un, l.sap) : (l.sap ? `SAP ${l.sap}` : '');
+      mov(r, ev, o.mov, l.it.Item_ID, f.armazem, l.q, { Unidade_ID: l.un, Observacao: obs });
+      if (d) r.tabelas.Documento_Linha.push({ Linha_GUID: N.uuid(), Documento_GUID: d.Documento_GUID, N_Linha: i + 1, Item_ID: l.it.Item_ID,
+        Descricao: l.sc ? l.desc : l.it.Nome, Batch_GUID: '', Quantidade: l.qd != null ? l.qd : l.q, Unidade_ID: l.un, Quantidade_Recebida: l.q, Observacao: obs });
+    });
+    if (d) usarDocumento(f.doc_tipo, dn);
+    r.codigo = ev.Evento_Codigo;
+    return guardar(r);
+  };
+
   // Enxertia (VIV-06): consome mudas porta-enxerto (a raiz) e garfos (a copa) e produz um Batch novo de mudas enxertadas, com a variedade do garfo.
   // As duas origens ficam ligadas pelos pais do Batch (genealogia): porta-enxerto -> sementes -> árvore-mãe; garfo -> fornecedor e variedade.
+  // D239: tipos de porta-enxerto em stock (mudas não enxertadas da espécie): [{ v: Variedade_ID ('' = genérico), nome, qtd }], o genérico no fim
+  N.tiposPortaEnxerto = function (especie) {
+    const bat = N.batches(), soma = new Map();
+    N.saldos().filter(s => s.Batch_GUID).forEach(s => {
+      const it = I.item[s.Item_ID] || {};
+      if (it.Item_Tipo_ID !== 'MUD' || /enxertad/i.test(it.Nome || '') || (especie && it.Especie_ID !== especie)) return;
+      const v = (bat[s.Batch_GUID] || {}).Variedade_ID || '';
+      soma.set(v, (soma.get(v) || 0) + s.Qtd);
+    });
+    return [...soma].map(([v, q]) => ({ v, nome: N.nomeVariedade(v) || 'Genérico (tipo desconhecido)', qtd: r3(q) }))
+      .sort((a, b) => (a.v === '') - (b.v === '') || a.nome.localeCompare(b.nome, 'pt'));
+  };
   N.enxertia = function (f) {
     const bat = N.batches(), bp = bat[f.porta_batch], bg = bat[f.garfo_batch], n = N.num(f.enxertados), gu = N.num(f.garfos_usados), gp = N.num(f.garfos_perdidos) || 0;
     exigir(I.ativ['VIV-06'], 'A atividade de enxertia não está na biblioteca: atualizar as listas.');
@@ -992,7 +1162,7 @@
     const r = novoRegisto('sementes_arvore', `Sementes da árvore ${a.Arvore_ID}${a.Codigo_Etiqueta ? ' (' + a.Codigo_Etiqueta + ')' : ''} · ${frutos.length} fruto(s) · ${N.fmt(total - rej)} sementes para o cofre`);
     const ev = evento(r, { Data: f.data, Atividade_ID: 'VIV-04', Lote_ID: f.lote, Quantidade_Executada: total - rej, Unidade_ID: it.Unidade_ID,
       Documento_Ref: cod, Observacao: [`Árvore-mãe ${a.Arvore_ID} (${a.Lote_ID})`, f.colheita ? `colhida a ${f.colheita}` : '', f.obs].filter(Boolean).join('. ') });
-    const b = batch(r, ev, { Item_ID: it.Item_ID, Lote_Origem_ID: a.Lote_ID || '', Arvore_Origem_ID: a.Arvore_ID, Codigo_Externo: cod });
+    const b = batch(r, ev, { Item_ID: it.Item_ID, Variedade_ID: a.Variedade_ID || '', Lote_Origem_ID: a.Lote_ID || '', Arvore_Origem_ID: a.Arvore_ID, Codigo_Externo: cod });   // D239: o tipo da árvore-mãe
     mov(r, ev, 'PRODUCAO', it.Item_ID, f.lote, total, { Batch_GUID: b.Batch_GUID });
     if (rej > 0) mov(r, ev, 'PERDA', it.Item_ID, f.lote, -rej, { Batch_GUID: b.Batch_GUID, Observacao: 'Rejeitadas no laboratório' }, true);
     frutos.forEach(x => {
@@ -1116,11 +1286,25 @@ N.urlEnvio = (base, nome) => {
   if (!/^MML_registos_[A-Za-z0-9_]+\.json$/.test(nome)) throw new Error('Nome de ficheiro inesperado: ' + nome);
   return u + '&nome=' + encodeURIComponent(nome);
 };
+// D250: listas automáticas por um fluxo Power Automate («MML Listas», gatilho HTTP, GET). O endereço (secreto) fica só no aparelho.
+// O fluxo pode devolver o mml_dados.json tal e qual ou embrulhado ({"$content-type", "$content": base64}); o base64 lê-se como UTF-8 (nomes com acentos).
+N.lerListasLink = function (resposta) {
+  let d = resposta;
+  if (typeof d === 'string') { try { d = JSON.parse(d.replace(/^﻿/, '')); } catch (e) { falha('O endereço das listas não devolveu um ficheiro de dados (resposta que não é JSON).'); } }
+  if (d && typeof d === 'object' && typeof d.$content === 'string') {
+    let txt;
+    try { const bin = atob(d.$content), b = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i); txt = new TextDecoder('utf-8').decode(b); }
+    catch (e) { falha('O endereço das listas devolveu um conteúdo ilegível.'); }
+    return N.lerListasLink(txt);
+  }
+  exigir(d && d.formato === 'mml-dados/1' && d.gerado_em, 'O endereço das listas não devolveu o mml_dados.json (confirmar o fluxo «MML Listas»).');
+  return d;
+};
   N.marcarEnviados = (ids, pacote) => { const s = new Set(ids), quando = N.agora(); S.registos.forEach(r => { if (s.has(r.id)) { r.enviado = quando; r.pacote = pacote || ''; } }); };
   // registos deste aparelho que usam os lotes de produção ou os documentos criados por outro (D169: a recusa diz qual)
   const NOME_TIPO = { colheita: 'Colheita', processamento: 'Processamento', embalagem: 'Embalagem', guia: 'Guia de transporte', rececao: 'Receção de guia', abastecimento: 'Abastecimento',
     combustivel: 'Entrada de combustível', conferencia: 'Conferência de combustível', atividade: 'Atividade', garfos: 'Garfos recebidos', enxertia: 'Enxertia',
-    inventario_mudas: 'Inventário de mudas', contagem: 'Contagem de stock', entrada_cofre: 'Entrada no cofre', sementes_arvore: 'Sementes das nossas árvores' };
+    inventario_mudas: 'Inventário de mudas', contagem: 'Contagem de stock', entrada_cofre: 'Entrada no cofre', sementes_arvore: 'Sementes das nossas árvores', material: 'Material recebido' };
   N.nomeTipoRegisto = t => NOME_TIPO[t] || t;
   N.codigoRegisto = r => r.codigo || (r.codigos || [])[0] || ((r.tabelas.Evento[0] || {}).Evento_Codigo) || '';
   N.descreverRegisto = r => `${N.nomeTipoRegisto(r.tipo)} ${N.codigoRegisto(r)} de ${((r.tabelas.Evento[0] || {}).Data || r.criado_em.slice(0, 10))}, gravado a ${r.criado_em.replace('T', ' às ').slice(0, 19)}`;
