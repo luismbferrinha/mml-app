@@ -20,18 +20,24 @@
   }
 
   // ------------------------------------------------------------ armazenamento no aparelho (IndexedDB)
+  // D284: a app nunca trabalha «só em memória» (os registos perder-se-iam ao fechar): ou o aparelho guarda, ou a app não abre para registar.
+  // Só os testes e as capturas (?teste=1, ?ver=) podem funcionar sem disco.
+  const SEM_AUTO = /[?&](teste=1|ver=)/.test(location.search);
+  const erroUtilizador = (msg, extra) => Object.assign(new Error(msg), { utilizador: true }, extra);
   const BDL = {
     db: null, mem: {},
-    abrir() {
+    abrir() {   // true = o disco do aparelho abriu; false = o browser recusou. Sem prazo: um tablet lento espera, nunca avança sem disco.
       return new Promise(res => {
+        const demora = setTimeout(() => { const e = $('#ecra'); if (e && !e.children.length) e.replaceChildren(h('div', { class: 'info' }, 'A abrir o armazenamento do aparelho… pode demorar um pouco. Não fechar a app.')); }, 3000);
+        const longa = setTimeout(() => ecraJanela('O aparelho está a demorar a abrir o armazenamento', 'Esperar mais um pouco ou tocar em «Tentar de novo». A app nunca regista sem o armazenamento do aparelho: o que se registasse perdia-se.', 'Tentar de novo', () => location.reload()), 20000);
         let feito = false;
-        const fim = db => { if (!feito) { feito = true; this.db = db || null; this.semDisco = !db; res(); } };
-        setTimeout(() => fim(null), 3000);   // se o browser não responder, a app arranca na mesma (avisa que não guarda)
+        const fim = db => { if (feito) return; feito = true; clearTimeout(demora); clearTimeout(longa); this.db = db || null; res(!!db); };   // a decisão é definitiva: nunca passa de memória a disco a meio
+        if (SEM_AUTO) setTimeout(() => fim(null), 3000);   // só nos testes e capturas: sem disco avança (a app a sério nunca)
         try {
           const rq = indexedDB.open('mml', 1);
           rq.onupgradeneeded = () => rq.result.createObjectStore('kv');
-          rq.onsuccess = () => fim(rq.result);
-          rq.onerror = rq.onblocked = () => fim(null);
+          rq.onsuccess = () => { rq.result.onversionchange = () => rq.result.close(); fim(rq.result); };
+          rq.onerror = () => fim(null);
         } catch (e) { fim(null); }
       });
     },
@@ -40,11 +46,65 @@
       return new Promise(res => { const rq = this.db.transaction('kv').objectStore('kv').get(k); rq.onsuccess = () => res(rq.result); rq.onerror = () => res(undefined); });
     },
     gravar(k, v) {
+      if (S.janelaPerdida) return Promise.resolve();   // a janela que perdeu a vez não grava nada (nem listas, nem pasta): nunca recua o que a outra gravou
       if (!this.db) { this.mem[k] = v; return Promise.resolve(); }
       return new Promise((res, rej) => { const tx = this.db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+    },
+    // grava vários valores NUMA só transação (tudo ou nada: os registos e o contador nunca ficam desencontrados) e, se vier `sessao`, só
+    // se ninguém tomou conta da app entretanto (a janela que perdeu a vez nunca grava por cima da outra)
+    gravarLote(pares, sessao) {
+      if (!this.db) { pares.forEach(([k, v]) => { this.mem[k] = v; }); return Promise.resolve(); }
+      return new Promise((res, rej) => {
+        const tx = this.db.transaction('kv', 'readwrite'), st = tx.objectStore('kv');
+        const escrever = () => pares.forEach(([k, v]) => st.put(v, k));
+        if (sessao) {
+          const g = st.get('sessao');
+          g.onsuccess = () => { if (g.result !== sessao) { rej(erroUtilizador('Esta janela foi substituída por outra.', { janela: true })); tx.abort(); } else escrever(); };
+        } else escrever();
+        tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error || new Error('A gravação foi cancelada.'));
+      });
     }
   };
-  async function persistir() { await BDL.gravar('registos', S.registos); await BDL.gravar('cont', S.cont); await BDL.gravar('cfg', S.cfg); }
+  async function persistir() {
+    if (S.janelaPerdida) throw erroUtilizador('Esta janela foi substituída por outra: usar a outra janela.', { janela: true });
+    try { await BDL.gravarLote([['registos', S.registos], ['cont', S.cont], ['cfg', S.cfg]], S.sessao); }
+    catch (e) { if (e.janela) perderJanela(); throw e; }
+  }
+  // D284: uma só janela da app de cada vez (Web Locks). Duas janelas (o ícone e um separador do Chrome) guardavam cada uma a lista inteira e a última
+  // a gravar apagava os registos da outra. A janela nova pede a vez ANTES de ler o que está no disco; se estiver ocupada, só toma conta quando o
+  // utilizador o diz, e lê tudo de novo do disco (nunca grava o que tem em memória). A «sessão» no disco apanha também os browsers sem Web Locks.
+  function tomarJanela() {   // true se esta janela ficou com a app
+    if (SEM_AUTO || !(navigator.locks && navigator.locks.request)) return Promise.resolve(true);   // nos testes e capturas (?teste=1, ?ver=) abrem-se muitas janelas: sem bloqueio
+    const pedir = () => new Promise(res => {
+      navigator.locks.request('mml-janela', { ifAvailable: true }, lock => { if (!lock) { res(false); return undefined; } res(true); return new Promise(() => {}); }).catch(perderJanela);
+    });
+    return pedir().then(tem => tem || new Promise(r => setTimeout(r, 800)).then(pedir));   // 2.ª tentativa: o bloqueio da janela que acabou de recarregar pode demorar a largar-se
+  }
+  function tomarPorAssalto() {
+    return new Promise(res => {
+      navigator.locks.request('mml-janela', { steal: true }, () => { res(); return new Promise(() => {}); }).catch(perderJanela);
+    });
+  }
+  async function lerEstado() {   // tudo o que a app tem de seu vem do disco; ao mesmo tempo, esta janela passa a ser a «sessão» válida
+    S.janelaPerdida = false;
+    S.sessao = N.uuid(); await BDL.gravar('sessao', S.sessao);
+    S.cfg = (await BDL.ler('cfg')) || null;
+    S.registos = (await BDL.ler('registos')) || [];
+    S.cont = Object.assign({ evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, (await BDL.ler('cont')) || {});
+  }
+  function ecraJanela(titulo, texto, botao, fn) {
+    const e = $('#ecra'); if (!e) return;
+    e.replaceChildren(h('h2', {}, titulo), h('div', { class: 'info' }, texto), h('button', { class: 'btn', type: 'button', onclick: fn }, botao));
+  }
+  async function usarEstaJanela() {   // toma a vez e recarrega: a janela volta a ler tudo do disco e arranca limpa (sem edições, fotos ou temporizadores antigos)
+    try { await tomarPorAssalto(); location.reload(); }
+    catch (e) { console.error(e); aviso(e.utilizador ? e.message : 'Não consegui tomar conta da app: ' + e.message); }
+  }
+  function perderJanela() {
+    if (S.janelaPerdida) return;
+    S.janelaPerdida = true;
+    ecraJanela('Esta janela foi substituída', 'A app foi aberta noutra janela e é nela que se regista. Nada do que está guardado se perdeu. Fechar esta janela; ou tocar em «Usar esta janela» para voltar a trabalhar aqui (a outra fica parada).', 'Usar esta janela', usarEstaJanela);
+  }
 
   // ------------------------------------------------------------ pasta de sincronização (D198, D199)
   // Nos PCs (Chrome/Edge) a app liga-se UMA vez à pasta MML_Sincronizacao do OneDrive: envia para «Enviar» e lê as listas de «Listas»
@@ -156,7 +216,7 @@
     return sel(ls.map(l => [l.Lote_ID, N.nomeLote(l.Lote_ID), (I.faz[l.Fazenda_ID] || {}).Fazenda_Nome || l.Fazenda_ID]), v, vazio == null ? 'Escolher…' : vazio);
   }
   const selPessoa = (v, vazio) => sel(Object.values(I.colab).sort((a, b) => String(a.Nome).localeCompare(String(b.Nome), 'pt')).map(c => [c.N_Mec, `${c.Nome} (${c.N_Mec})`]), v, vazio || 'Escolher…');
-  const selEquip = (filtro, vazio) => sel(Object.values(I.equip).filter(filtro || (() => true)).map(e => [e.Equipamento_ID, N.nomeEquip(e.Equipamento_ID)]), null, vazio || 'Escolher…');
+  const selEquip = (filtro, vazio) => sel(Object.values(I.equip).filter(filtro || (() => true)).map(e => [e.Equipamento_ID, N.rotuloEquip(e.Equipamento_ID)]), null, vazio || 'Escolher…');
   const btn = (txt, fn, cls) => h('button', { class: 'btn ' + (cls || ''), onclick: fn, type: 'button' }, txt);
 
   // ------------------------------------------------------------ caixa de pesquisa nas listas longas (D170): filtra ao escrever por nome, código, espécie e TaxID
@@ -290,9 +350,11 @@
     navegacoes++;
     fotosWidget = null;
     if (edicao && navegacoes > edicao.nav) { N.repor(edicao.ret); edicao = null; aviso('Edição cancelada: o registo ficou como estava.', 'ok'); }
+    const manterPosicao = $('#titulo').textContent === (titulo || 'Mamaland · Registo');   // o mesmo ecrã a refazer-se (ex.: «Registos» depois de apagar) fica onde estava
     $('#titulo').textContent = titulo || 'Mamaland · Registo';
     $('#voltar').hidden = !titulo;
-    const m = $('#ecra'); m.replaceChildren(...conteudo.flat(Infinity).filter(Boolean));   // listas dentro de listas (ex.: «Enviados», melhoria 17) window.scrollTo(0, 0);
+    const m = $('#ecra'); m.replaceChildren(...conteudo.flat(Infinity).filter(Boolean));   // listas dentro de listas (ex.: «Enviados», melhoria 17)
+    if (!manterPosicao) window.scrollTo(0, 0);   // D284: ao mudar de ecrã a página volta ao topo (estava dentro de um comentário)
     const n = S.dados ? N.porEnviar().length : 0, fb = S.dados ? N.enviadosForaDaBD() : { espera: [], rejeitados: [] }, nc = fb.espera.length, nr = fb.rejeitados.length;
     mostrarFaixa();
     $('#estado').innerHTML = S.cfg ? `${S.cfg.tablet} · ${N.nomePessoa(S.cfg.n_mec).split(' ')[0] || ''}<br>${nr ? '<b>⚠ ' + nr + ' rejeitado(s)</b>' : n ? n + ' por enviar' : nc ? nc + ' por confirmar' : 'tudo confirmado'}${S.dados && S.dados.gerado_em ? (listasAntigas() ? `<br><b>⚠ listas de há ${idadeTexto(N.idadeListasHoras())}</b>` : '<br>listas de ' + String(S.dados.gerado_em).slice(8, 10) + '/' + String(S.dados.gerado_em).slice(5, 7) + ' ' + String(S.dados.gerado_em).slice(11, 16)) : ''}` : '';
@@ -1210,7 +1272,7 @@
       const titulo = g.k === 'AV' ? `${l0.objeto}` : g.ls.map(l => `${N.fmt(N.num(l.qtd) || 0, 3)} ${l.unidade || ''} ${l.descricao}`.trim()).slice(0, 3).join(' · ') + (g.ls.length > 3 ? ` (+${g.ls.length - 3})` : '');
       const sub = [g.id, l0.fp || l0.pm || l0.evt || '', g.k === 'AV' ? l0.local : '', `desde ${N.dataCurta ? N.dataCurta(l0.data) : l0.data}`].filter(Boolean).join(' · ');
       return h('div', { class: 'cartao', onclick: () => mudarSeg(g) }, h('div', { class: 't' }, titulo),
-        h('div', { class: 's' }, sub), h('div', { class: 's' }, h('b', {}, estados), porEnviar(g.id) ? ' · ⏳ mudança por sincronizar' : ''));
+        h('div', { class: 's' }, sub), l0.reincide ? h('div', { class: 's' }, `↩ Pode ser a mesma avaria da ${l0.reincide}`) : '', h('div', { class: 's' }, h('b', {}, estados), porEnviar(g.id) ? ' · ⏳ mudança por sincronizar' : ''));
     };
     const gs = K === 'AV' ? grupo(seg.avarias, 'AV') : grupo(seg.requisicoes, 'RQ');
     ecra(K === 'AV' ? 'Avarias em aberto' : 'Pedidos de material', h('div', { class: 'info' }, seg.gerado_em ? `Estado no escritório em ${String(seg.gerado_em).replace('T', ' ').slice(0, 16)}. `
@@ -1348,6 +1410,7 @@
     const c = { data: inp('date', N.hoje(), { max: N.hoje() }), lote: selLote(tipos.length ? tipos : null), eq: sel(S.dados.tabelas.Equipa.map(e => [e.Equipa_ID, `${e.Equipa_ID} · ${e.Nome || ''}`]), null, '—'), q: inp('number'),
       nt: inp('number', '', { step: '1' }), hi: inp('time'), hf: inp('time'), obs: h('textarea', {}), oc: h('textarea', {}), octipo: sel(S.dados.tabelas.Ocorrencia_Tipo.filter(o => !(at.Atividade_ID === 'MNT-04' && o.Ocorrencia_Tipo_ID === 'FALTA_MATERIAL')).map(o => [o.Ocorrencia_Tipo_ID, o.Nome]), 'OUTRA'),
       oceq: !at.Sec_Equipamento && at.Sec_Ocorrencia ? selEquip(null, '— nenhuma (não é uma máquina)') : null };   // D202: sem secção de máquinas, a máquina escolhe-se no próprio problema
+    let verReincide = null;   // D279: a pergunta da reincidência refaz-se quando a máquina ou a data mudam
     const movs = [], maqs = [], meds = [], dM = h('div', {}), dQ = h('div', {}), dD = h('div', {});
     const tm = N.tiposMovimento(at.Atividade_ID).filter(t => t !== 'CORRECAO');   // a correção de stock faz-se pela contagem (D165): aqui só somava
     function maisMov() {
@@ -1367,11 +1430,15 @@
     }
     function maisMaq() {   // melhoria 12: rótulos claros, com a unidade do contador da máquina (km nas viaturas, h nos tratores e industriais)
       const r = { e: selEquip(null), op: selPessoa(null, 'Operador…'), hrs: inp('number', '', { placeholder: 'h' }), cont: inp('number', '', { placeholder: 'leitura' }) };
-      const rotC = h('label', {});
-      const un = () => { const u = N.unidadeContador(r.e.value); rotC.replaceChildren(u ? `Leitura do ${N.nomeContador(u)} no fim (${u})` : 'Conta-km ou conta-horas (leitura no fim)', h('small', {}, ' · se tiver')); };
-      r.e.onchange = un; un();
+      const rotC = h('label', {}), ultC = h('div', { class: 'mut' });
+      const un = () => {   // D284: a leitura do painel e as horas de trabalho são coisas diferentes (T05 trocou-as); na MNT-01 a oficina pede sempre a leitura
+        const u = N.unidadeContador(r.e.value), ult = u && r.e.value ? N.ultimoContador(r.e.value) : null;
+        rotC.replaceChildren(u ? `Leitura do ${N.nomeContador(u)} no fim (${u}), a do painel` : 'Conta-km ou conta-horas (leitura no fim)', h('small', {}, u && at.Atividade_ID === 'MNT-01' ? ' · a oficina pede-a sempre' : ' · se tiver'));
+        ultC.textContent = ult ? `Última leitura conhecida: ${N.fmt(ult.valor)} ${u} (${ult.data})` : '';
+      };
+      r.e.onchange = () => { un(); if (verReincide) verReincide(); }; un();
       maqs.push(r); dQ.append(h('div', { class: 'cartao' }, r.e, h('div', { style: 'margin-top:8px' }, campo('Operador', r.op)),
-        h('div', { class: 'dois', style: 'margin-top:8px' }, campo('Horas que a máquina trabalhou neste trabalho', r.hrs), h('div', {}, rotC, r.cont))));
+        h('div', { class: 'dois', style: 'margin-top:8px' }, campo('Horas que a máquina trabalhou neste trabalho', r.hrs, 'só o tempo deste trabalho (não a leitura do painel)'), h('div', {}, rotC, r.cont, ultC))));
     }
     // D220 (S6): só as famílias de medição da atividade (Familias_Medicao; vazio ou listas v2.8 = todas); «Outro parâmetro (todos)» nunca impede uma medição (D192)
     const lista = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean), famsAt = lista(at.Familias_Medicao), atrsAt = lista(at.Atributos_Arvore);
@@ -1520,6 +1587,20 @@
     const mnt04 = at.Atividade_ID === 'MNT-04' && c.oceq, estAgora = mnt04 ? sel(Object.values(I.estEquip).map(x => [x.Estado_ID, `${x.Nome} (${x.Estado_ID})`]), null, '— não sei') : null;
     const cxAgora = mnt04 ? h('div', { hidden: true }, campo('Como está a máquina agora?', estAgora, 'opcional')) : '';
     if (mnt04) { const vis = () => { cxAgora.hidden = !c.oceq.value || !Object.keys(I.estEquip).length; if (cxAgora.hidden) estAgora.value = ''; }; const o = c.oceq.onchange; c.oceq.onchange = () => { if (o) o(); vis(); }; vis(); }
+    // D279: a mesma avaria voltou? Só com uma avaria desta máquina resolvida há 30 dias ou menos; no fim do formulário, como o campo anterior (D169)
+    const comReincide = ['MNT-04', 'MNT-02'].includes(at.Atividade_ID), reincide = comReincide ? sel([], null, '— não sei') : null;
+    const cxReincide = comReincide ? h('div', { hidden: true }, campo('Esta máquina foi reparada há pouco tempo. É a mesma avaria que voltou?', reincide, 'opcional')) : '';
+    if (comReincide) {
+      verReincide = () => {
+        const antes = reincide.value, l = N.avariasRecentes(c.oceq ? c.oceq.value : (maqs[0] ? maqs[0].e.value : ''), c.data.value);
+        reincide.replaceChildren(h('option', { value: '' }, '— não sei'), ...(l.length ? [...l.map(x => h('option', { value: x.ref },
+          `Sim, voltou: ${x.descricao.slice(0, 70)} (resolvida a ${x.fechada.slice(8, 10)}/${x.fechada.slice(5, 7)}, ${x.ref.split(' ')[0]})`)), h('option', { value: 'NAO' }, 'Não, é outro problema')] : []));
+        reincide.value = [...reincide.options].some(o => o.value === antes) ? antes : '';
+        cxReincide.hidden = !l.length;
+      };
+      if (c.oceq) { const o = c.oceq.onchange; c.oceq.onchange = () => { if (o) o(); verReincide(); }; }
+      c.data.onchange = verReincide; verReincide();
+    }
     corpo.replaceChildren(h('div', { class: 'info' }, at.Descricao || at.Nome), AJUDA[at.Atividade_ID] ? h('div', { class: 'info' }, AJUDA[at.Atividade_ID]) : '',
       h('div', { class: 'dois' }, campo('Data', c.data), campo('Equipa', c.eq)), campo('Onde', c.lote),
       // D202: reportar um problema (MNT-04) não é um trabalho: sem quantidade, pessoas nem horas
@@ -1534,8 +1615,8 @@
       ...(at.Sec_Ocorrencia ? [h('h2', {}, at.Sec_Ocorrencia === 'O' ? 'Problema ou avaria (obrigatório)' : 'Problema ou avaria (se houve)'), c.octipo,
         c.oceq ? h('div', { style: 'margin-top:8px' }, campo('Máquina ou equipamento', c.oceq, 'se for o caso')) : '',
         h('div', { style: 'margin-top:8px' }, campo(at.Atividade_ID === 'MNT-04' ? 'O que se passa e onde exatamente' : 'Descrição', c.oc)), ...(fts ? fts.elementos : [])] : []), campo('Observações', c.obs),
-      cxAgora,
-      btn('Guardar registo', () => registarComAlerta(() => [N.alertaPessoas(c.nt.value, pes.length),
+      cxAgora, cxReincide,
+      btn('Guardar registo', () => registarComAlerta(() => [N.alertaPessoas(c.nt.value, pes.length), N.alertaMaquinas(maqs.map(r => ({ equipamento: r.e.value, contador: r.cont.value })), c.data.value, at.Atividade_ID),
         at.Atividade_ID === 'MNT-04' && fts && !fts.fotos.length ? 'Sem fotografias: uma fotografia do problema ajuda quem o vai resolver. Pode guardar assim.' : ''].filter(Boolean).join(' '),
       c.obs, () => N.atividade({ atividade: at.Atividade_ID, data: c.data.value, lote: c.lote.value, equipa: c.eq.value, quantidade: c.q.value, n_trab: c.nt.value, hora_ini: c.hi.value, pessoas: pes.slice(),
         fotos: fts ? fts.fotos.slice() : [],
@@ -1545,7 +1626,7 @@
         estados_equip: mnt04 ? (c.oceq.value && estAgora.value ? [{ equipamento: c.oceq.value, valor: estAgora.value }] : [])
           : ests.map(r => ({ equipamento: r.e.value || (maqs[0] ? maqs[0].e.value : ''), valor: r.v.value })),
         estados_arvore: arvs.map(r => ({ arvore: r.a.value, atributo: r.at.value, valor: r.v ? r.v.value : '' })),
-        ocorrencia: { tipo: c.octipo.value, descricao: c.oc.value, equipamento: c.oceq ? c.oceq.value : '' }, causa_nas_baixas: true }), atividade)));
+        ocorrencia: { tipo: c.octipo.value, descricao: c.oc.value, equipamento: c.oceq ? c.oceq.value : '' }, reincide: reincide ? reincide.value : '', causa_nas_baixas: true }), atividade)));
   }
 
   // ------------------------------------------------------------ stock e registos
@@ -1582,7 +1663,9 @@
         return h('div', { class: 'cartao aviso-forte' }, h('div', { class: 't' }, `⚠ REJEITADO no escritório: ${rs.length} registo(s) NÃO estão na BD`),
           h('div', { class: 's' }, `Ficheiro ${x.ficheiro}. ${x.motivo ? 'Motivo: ' + x.motivo : ''}`),
           h('div', { class: 's' }, '«Corrigir» volta a pôr estes registos em «por enviar»: corrigir (Editar) ou apagar o registo indicado e enviar de novo. O stock deste aparelho continua a contá-los.'),
-          h('button', { class: 'btn sec peq', type: 'button', onclick: async () => { try { const n = N.reabrir(x.ficheiro); await persistir(); aviso(`${n} registo(s) de volta a «por enviar».`, 'ok'); registos(); } catch (e) { aviso(e.message); } } }, 'Corrigir')); }),
+          h('button', { class: 'btn sec peq', type: 'button', onclick: async () => { try { const n = N.reabrir(x.ficheiro); await persistir(); const tr = N.codigosRenovados || [], nr = N.codigosNaoRenovados || [];
+            if (nr.length) aviso(`${n} registo(s) de volta a «por enviar», mas o código ${nr.join(', ')} é repetido e não se pode trocar: apagar esse registo e refazê-lo.`);
+            else aviso(`${n} registo(s) de volta a «por enviar»${tr.length ? '; código repetido trocado por um novo (' + tr.map(t => t.de + ' → ' + t.para).join(', ') + ')' : ''}.`, 'ok'); registos(); } catch (e) { aviso(e.message); } } }, 'Corrigir')); }),
       semRec.map(p => h('div', { class: 'cartao aviso-forte' }, h('div', { class: 't' }, `⚠ Sem confirmação da BD: ${p.registos.length} registo(s) do ficheiro criado a ${dataHora(p.enviado)}`),
         h('div', { class: 's' }, `As listas do escritório (de ${hora}) ainda não têm estes registos. Se o ficheiro já está na pasta Enviar, basta esperar que o escritório o importe. Se o ficheiro se perdeu, voltar a criá-lo: não fica nada repetido.`),
         h('button', { class: 'btn sec peq', type: 'button', onclick: () => reenviar(p.pacote) }, 'Voltar a criar o ficheiro'))),
@@ -1680,10 +1763,16 @@
   async function arrancar() {
     $('#voltar').onclick = inicio;
     new MutationObserver(ligarPesquisas).observe($('#ecra'), { childList: true, subtree: true });
-    await BDL.abrir();
-    S.cfg = (await BDL.ler('cfg')) || null;
-    S.registos = (await BDL.ler('registos')) || [];
-    S.cont = Object.assign({ evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, (await BDL.ler('cont')) || {});
+    if (!(await BDL.abrir())) {   // D284: sem disco não se regista (os registos perder-se-iam ao fechar)
+      if (SEM_AUTO) BDL.semDisco = true;
+      else return ecraJanela('Este aparelho não deixa guardar', 'O browser não deixou a app guardar os registos neste aparelho, por isso a app não abre para registar: o que se registasse perdia-se ao fechar. Usar o Chrome normal (não a janela anónima) e tentar de novo.', 'Tentar de novo', () => location.reload());
+    }
+    if (!(await tomarJanela())) return ecraJanela('A app já está aberta noutra janela', 'Registar em duas janelas ao mesmo tempo apaga registos. Fechar a outra janela (ou o separador do Chrome) e abrir de novo; ou tocar em «Usar esta janela» e a outra fica parada. Nada do que está guardado se perde.', 'Usar esta janela', usarEstaJanela);
+    return arrancarDepoisDaJanela();
+  }
+  async function arrancarDepoisDaJanela() {
+    S.arrancou = true;
+    await lerEstado();
     let d = await BDL.ler('dados'), novos = false;
     if (location.protocol.startsWith('http')) {   // há um mml_dados.json ao lado e é mais recente: atualiza as listas (sem rede fica com os guardados)
       try { const r = await fetch('mml_dados.json', { cache: 'no-store' }); if (r.ok) { const n = await r.json(); if (!d || String(n.gerado_em) > String(d.gerado_em)) { novos = !!d; d = n; await BDL.gravar('dados', d); } } } catch (e) { /* sem ficheiro ao lado: pede-se ao utilizador */ }
@@ -1783,6 +1872,30 @@
         const falta = ['Estado da máquina no fim (obrigatório)', 'Problema ou avaria (obrigatório)'].filter(x => !txt.includes(x));
         res.push(`mnt02:${falta.length ? 'ERRO falta ' + falta.join(' e ') + ' [' + s.value + ']' : 'ok'}`);
       } catch (e) { res.push('mnt02:ERRO ' + e.message); }
+      try {   // D279: a pergunta da reincidência só aparece com uma avaria resolvida há pouco, grava-se e repõe-se ao editar
+        const seg0 = S.dados.seguimento, eq = Object.keys(I.equip).find(e => /^EP-TA-/.test(e)), outra = Object.keys(I.equip).find(e => /^EL-RC-/.test(e));
+        S.dados.seguimento = { avarias: [{ id: 'AV-TESTE-01', linha: '1', objeto: `${eq} · TESTE`, descricao: 'TESTE fuga', estado: 'Resolvido', mudou_em: N.hoje() }], fechados: { AV: ['Resolvido', 'Anulada'] } };
+        try {
+          const lista = t => Array.from(document.querySelectorAll('#ecra select')).find(x => Array.from(x.options).some(o => o.value === t));
+          const perg = () => Array.from(document.querySelectorAll('#ecra label')).find(l => l.textContent.startsWith('Esta máquina foi reparada')), vis = () => !perg().closest('[hidden]');
+          atividade('MNT-04'); const m = lista(eq);
+          if (vis()) throw new Error('aparece sem máquina');
+          m.value = outra; m.onchange(); if (vis()) throw new Error('aparece noutra máquina');
+          m.value = eq; m.onchange(); if (!vis()) throw new Error('não aparece');
+          lista('NAO').value = 'AV-TESTE-01 L1';
+          const lo = Array.from(document.querySelectorAll('#ecra label')).find(l => l.textContent.startsWith('Onde')).parentElement.querySelector('select'); lo.value = 'FAZ-001'; lo.onchange();
+          await registar(() => N.atividade({ atividade: 'MNT-04', data: N.hoje(), lote: 'FAZ-001', reincide: lista('NAO').value, ocorrencia: { tipo: 'OUTRA', descricao: 'TESTE', equipamento: eq } }));
+          const r = S.registos[S.registos.length - 1];
+          try {
+            if (r.tabelas.Evento[0].Documento_Ref !== 'Reincidência de AV-TESTE-01 L1') throw new Error('não gravou: ' + r.tabelas.Evento[0].Documento_Ref);
+            editar(r); if (!lista('NAO') || lista('NAO').value !== 'AV-TESTE-01 L1') throw new Error('editar não repôs a resposta');
+            inicio();
+          } finally { const i = S.registos.indexOf(r); if (i >= 0) S.registos.splice(i, 1); await persistir(); }
+          atividade('MNT-02'); const q = Array.from(document.querySelectorAll('#ecra select')).filter(x => Array.from(x.options).some(o => o.value === eq))[0];
+          q.value = eq; q.onchange(); if (!vis()) throw new Error('não aparece na reparação (MNT-02)');
+          res.push('reincidencia:ok');
+        } finally { S.dados.seguimento = seg0; }
+      } catch (e) { res.push('reincidencia:ERRO ' + e.message); }
       try {   // D201: quem trabalhou — 2 pessoas → n.º 2, sem repetidos; baixar para 1 volta a 2. D202: «Reportar problema» sem pessoas nem horas, com a máquina
         atividade(); const s = $('#ecra select'); s.value = 'CAM-03'; s.onchange();
         const escP = Array.from(document.querySelectorAll('#ecra select')).find(x => Array.from(x.options).some(o => o.textContent === 'Acrescentar pessoa…'));

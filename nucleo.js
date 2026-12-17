@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-11a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-16b';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -52,6 +52,12 @@
     const e = I.equip[id]; if (!e) return id || '';
     const m = I.modelo[e.Modelo_ID] || {}, tp = ((S.dados.tabelas.Equipamento_Tipo || []).find(t => t.Classe_ID === e.Classe_ID && t.Tipo_ID === e.Tipo_ID) || {}).Nome;
     return [id, m.Marca || tp, m.Modelo && m.Modelo !== 'PENDENTE' ? m.Modelo : '', e.Matricula].filter(Boolean).join(' · ');
+  };
+  // D279: nas listas de escolha o tipo vem logo a seguir ao código («EL-RC-003 · Roçadora · Husqvarna · 555FX»), para não se trocar de máquina
+  N.rotuloEquip = id => {
+    const e = I.equip[id]; if (!e) return id || '';
+    const m = I.modelo[e.Modelo_ID] || {}, tp = ((S.dados.tabelas.Equipamento_Tipo || []).find(t => t.Classe_ID === e.Classe_ID && t.Tipo_ID === e.Tipo_ID) || {}).Nome;
+    return [id, String(tp || '').replace(/\s*\(.*\)$/, ''), m.Marca, m.Modelo && m.Modelo !== 'PENDENTE' ? m.Modelo : '', e.Matricula].filter(Boolean).join(' · ');
   };
   // armazém da mesma fazenda de um local (por defeito para guardar o produto embalado, D168)
   N.armazemDe = lote => { const l = I.lote[lote]; if (!l) return ''; if (l.Lote_Tipo_ID === 'ARM') return lote;
@@ -776,6 +782,12 @@
     const meds = (f.medicoes || []).filter(m => m.parametro && N.num(m.valor) != null);
     exigir(a.Sec_Movimento !== 'O' || movs.length, `«${a.Nome}» precisa de pelo menos um material ou produto.`);
     exigir(a.Sec_Equipamento !== 'O' || maqs.length, `«${a.Nome}» precisa de pelo menos uma máquina.`);
+    // D284 (T05, 2026-12-15: a leitura do conta-horas foi escrita nas horas de trabalho): a oficina pede sempre a leitura nas revisões (MNT-01): não é obrigatória, mas a app avisa quando falta (N.alertaMaquinas);
+    // as horas de uma tarefa (um dia) nunca passam de 24 (recusar o impossível, D192); uma leitura abaixo da última conhecida é só alerta (N.alertaMaquinas)
+    maqs.forEach(m => {
+      const u = N.unidadeContador(m.equipamento), hrs = N.num(m.horas), c = N.num(m.contador), nome = N.nomeContador(u);
+      exigir(hrs == null || hrs <= 24, `Horas a mais em ${m.equipamento}: ${N.fmt(hrs)} h num só trabalho. Parece a leitura do ${u ? nome : 'conta-horas'}: escrevê-la no campo da leitura. Em «Horas que a máquina trabalhou» vai só o tempo deste trabalho.`);
+    });
     exigir(a.Sec_Medicao !== 'O' || meds.length, `«${a.Nome}» precisa de pelo menos uma medição.`);
     // as mesmas obrigatoriedades do validador (N28): o que a app grava, o importador aceita
     const estE = (f.estados_equip || []).filter(x => x.equipamento && x.valor), estA = (f.estados_arvore || []).filter(x => x.arvore && x.atributo && String(x.valor || '').trim());
@@ -832,7 +844,7 @@
     const r = novoRegisto('atividade', `${a.Nome_App || a.Nome} · ${f.lote}${q ? ' · ' + N.fmt(q) + ' ' + (a.Unidade_Principal || '') : ''}`);
     const ev = evento(r, { Data: f.data, Hora_Inicio: f.hora_ini || '', Hora_Fim: f.hora_fim || '', Atividade_ID: a.Atividade_ID, Lote_ID: f.lote, Equipa_ID: f.equipa || '',
       Quantidade_Executada: q == null ? '' : q, Unidade_ID: q == null ? '' : (a.Unidade_Principal || ''), N_Trabalhadores: N.num(f.n_trab) || '',
-      Estado_Tarefa: f.estado || 'Concluída', Documento_Ref: f.documento || '', Observacao: f.obs || '',
+      Estado_Tarefa: f.estado || 'Concluída', Documento_Ref: f.documento || N.refReincidencia(f.reincide), Observacao: f.obs || '',
       Quadrados: quadTxt, Ciclo_Novo: quadTxt && f.ciclo_novo ? 'S' : '' });
     movs.forEach(m => {
       const it = I.item[m.item], sinal = Number((I.movTipo[m.tipo] || {}).Sinal) || 1, rastreado = N.sim((I.itemTipo[it.Item_Tipo_ID] || {}).Rastreado_por_Batch);
@@ -971,6 +983,29 @@
   // A lista vem do seguimento (S.dados.seguimento, copiado pela sincronização). Uma mudança = 1 evento GES-04: Documento_Ref «AV-… L1,2»,
   // Observacao «Estado: <visto> → <novo>. <comentário>» (ou só o comentário). A sincronização só a aplica se o estado ainda for o que se viu.
   N.seguimento = () => S.dados.seguimento || {};
+  // D279: reincidência. Ao reportar (MNT-04) ou reparar (MNT-02), se a máquina teve uma avaria resolvida há 30 dias ou menos, a app pergunta se é a
+  // mesma que voltou. A resposta vai no Documento_Ref do evento (sem mudar o esquema); sem resposta, a sincronização sugere-a sozinha
+  // (reincidencia() do seguimento_terreno.py, com as mesmas regras). Nunca impede de gravar; quem reabre é o escritório.
+  N.DIAS_REINCIDENCIA = 30;
+  N.SEM_REINCIDENCIA = 'Sem reincidência';
+  N.refReincidencia = r => !r ? '' : r === 'NAO' ? N.SEM_REINCIDENCIA : `Reincidência de ${r}`;
+  const so = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  function daMaquina(eq, objeto) {   // pelo código ou pela matrícula, se não for um marcador «(…)» nem estiver repetida no cadastro (D250)
+    const e = I.equip[eq], txt = String(objeto || '');
+    if (!e) return false;
+    if (new RegExp(`(^|[^A-Z0-9-])${eq}(?![0-9])`).test(txt)) return true;
+    const m = String(e.Matricula || ''), c = so(m);
+    if (m.startsWith('(') || c.length < 4 || Object.values(I.equip).some(x => x !== e && so(x.Matricula) === c)) return false;
+    return new RegExp(`(^|[^A-Za-z0-9])${c.split('').join('[\\s./-]*')}(?![A-Za-z0-9])`, 'i').test(txt);
+  }
+  N.avariasRecentes = function (eq, data) {   // [{ ref: 'AV-… L1', fechada, descricao }], a mais recente primeiro
+    const ls = eq ? (N.seguimento().avarias || []).filter(l => daMaquina(eq, l.objeto)) : [], fechados = (N.seguimento().fechados || {}).AV || [];
+    if (ls.some(l => !fechados.includes(l.estado))) return [];   // já há uma em aberto: o registo novo junta-se a essa
+    const dias = l => Math.round((Date.parse(data || N.hoje()) - Date.parse(String(l.mudou_em).slice(0, 10))) / 864e5);
+    return ls.filter(l => l.estado === 'Resolvido' && l.mudou_em && dias(l) >= 0 && dias(l) <= N.DIAS_REINCIDENCIA)
+      .sort((a, b) => String(b.mudou_em).localeCompare(String(a.mudou_em)) || String(b.id).localeCompare(String(a.id)))
+      .map(l => ({ ref: `${l.id} L${l.linha}`, fechada: String(l.mudou_em).slice(0, 10), descricao: l.descricao || '' }));
+  };
   N.mudarSeguimento = function (f) {
     const seg = N.seguimento(), k = String(f.id || '').slice(0, 2), lista = k === 'AV' ? seg.avarias : seg.requisicoes;
     const linhas = (lista || []).filter(l => l.id === f.id && (f.linhas || []).includes(String(l.linha)));
@@ -1270,12 +1305,48 @@
     return { ok: !porEnviar && !f.espera.length && !f.rejeitados.length, porEnviar, porConfirmar: f.espera.length, rejeitados: f.rejeitados.length };
   };
   // «Corrigir» um ficheiro rejeitado: os registos dele que a BD não tem voltam a «por enviar» (editam-se ou apagam-se e enviam-se de novo)
+  // D192: o que a app mede grava-se sempre; avisa (e deixa guardar com observação) quando falta a leitura do conta-horas na MNT-01 ou quando está abaixo da última conhecida
+  N.alertaMaquinas = function (maquinas, data, atividade) {
+    return (maquinas || []).filter(m => m.equipamento).map(m => {
+      const u = N.unidadeContador(m.equipamento), c = N.num(m.contador);
+      if (!u) return '';
+      if (c == null || c <= 0) return atividade === 'MNT-01' ? `Falta a leitura do ${N.nomeContador(u)} (${u}) de ${m.equipamento}: a oficina pede-a sempre nas revisões (é o número do painel da máquina). Pode guardar sem ela.` : '';
+      const ult = N.ultimoContador(m.equipamento, data);
+      return ult && c + EPS < ult.valor ? `A leitura do ${N.nomeContador(u)} de ${m.equipamento} (${N.fmt(c)} ${u}) é menor do que a última conhecida (${N.fmt(ult.valor)} ${u} em ${ult.data}): confirmar o número do painel.` : '';
+    }).filter(Boolean).join(' ');
+  };
   N.reabrir = function (ficheiro) {
     const rej = N.rejeitadosDe(), rs = S.registos.filter(r => r.enviado && rej[r.id] && rej[r.id].ficheiro === ficheiro && !naBD(r));
     exigir(rs.length, 'Não há registos deste ficheiro para corrigir neste aparelho.');
-    rs.forEach(r => { r.enviado = false; delete r.pacote; });
+    N.codigosRenovados = []; N.codigosNaoRenovados = [];
+    rs.forEach(r => { r.enviado = false; delete r.pacote; const x = renovarCodigosRepetidos(r, (rej[r.id] || {}).motivo); N.codigosRenovados.push(...x.trocas); N.codigosNaoRenovados.push(...x.naoRenovaveis); });
     return rs.length;
   };
+  // D284 (L33): rejeitado por «valor único repetido» (S06). O ficheiro de erros do escritório diz qual: `C S06 Evento.Evento_Codigo linha 24: Valor único
+  // repetido (…) [EVT-T05-000027]`. Dá-se código novo, da sequência deste aparelho, só ao EVT-/BAT- do aparelho que aparece entre parêntesis retos
+  // (se o texto vier cortado e não nomear nenhum código, aos EVT-). Um código natural repetido (COL-…, SAC-…, CX-…, D200) NÃO se troca: o registo
+  // tem de ser apagado e refeito (fica em N.codigosNaoRenovados). Os registos ligam-se por GUID, por isso nada mais muda; o código antigo, onde
+  // apareça escrito no próprio registo (resumo, código), troca-se pelo novo.
+  function renovarCodigosRepetidos(r, motivo) {
+    const txt = String(motivo || '');
+    if (!/S06|repetid/i.test(txt)) return { trocas: [], naoRenovaveis: [] };
+    const valores = [...txt.matchAll(/\[([^\]\n]+)\]/g)].map(m => m[1].trim());
+    const evs = (r.tabelas && r.tabelas.Evento) || [], bats = (r.tabelas && r.tabelas.Batch) || [];
+    const candidatos = [...evs.map(e => ({ l: e, c: 'Evento_Codigo', t: 'evt', pre: 'EVT' })), ...bats.map(b => ({ l: b, c: 'Batch_Codigo', t: 'bat', pre: 'BAT' }))]
+      .filter(x => new RegExp(`^${x.pre}-${tablet()}-\\d{6}$`).test(String(x.l[x.c] || '')));
+    const doRegisto = JSON.stringify(r.tabelas || {});
+    const nomeados = valores.filter(v => doRegisto.includes(v));
+    let alvo = candidatos.filter(x => nomeados.includes(x.l[x.c]));
+    if (!valores.length) alvo = candidatos.filter(x => x.t === 'evt');   // o texto não nomeia nenhum código (veio cortado): o caso comum é o código do evento
+    const naoRenovaveis = nomeados.filter(v => !alvo.some(x => x.l[x.c] === v));
+    const trocas = [];
+    alvo.forEach(x => { const antigo = x.l[x.c], novo = `${x.pre}-${tablet()}-${pad(seq(x.t), 6)}`; x.l[x.c] = novo; trocas.push({ de: antigo, para: novo }); });
+    if (trocas.length) {
+      ['codigo', 'resumo'].forEach(k => { if (typeof r[k] === 'string') trocas.forEach(t => { r[k] = r[k].split(t.de).join(t.para); }); });
+      if (Array.isArray(r.codigos)) r.codigos = r.codigos.map(c => { const t = trocas.find(x => x.de === c); return t ? t.para : c; });
+    }
+    return { trocas, naoRenovaveis };
+  }
   N.nomeExportacao = () => `MML_registos_${tablet()}_${N.agora().replace(/[-:]/g, '').replace('T', '_')}.json`;
 // S3b (D218): envio automático por um fluxo Power Automate. O endereço (secreto) escreve-se em cada aparelho na Configuração, nunca no código.
 // O fluxo só aceita nomes MML_registos_*.json e grava o ficheiro na pasta Enviar; a confirmação continua a vir das listas (D195).
