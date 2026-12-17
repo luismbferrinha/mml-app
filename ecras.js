@@ -1433,7 +1433,7 @@
       const rotC = h('label', {}), ultC = h('div', { class: 'mut' });
       const un = () => {   // D284: a leitura do painel e as horas de trabalho são coisas diferentes (T05 trocou-as); na MNT-01 a oficina pede sempre a leitura
         const u = N.unidadeContador(r.e.value), ult = u && r.e.value ? N.ultimoContador(r.e.value) : null;
-        rotC.replaceChildren(u ? `Leitura do ${N.nomeContador(u)} no fim (${u}), a do painel` : 'Conta-km ou conta-horas (leitura no fim)', h('small', {}, u && at.Atividade_ID === 'MNT-01' ? ' · a oficina pede-a sempre' : ' · se tiver'));
+        rotC.replaceChildren(u ? `Leitura do ${N.nomeContador(u)} no fim (${u}), a do painel` : 'Conta-km ou conta-horas (leitura no fim)', h('small', {}, u && ['MNT-01', 'MNT-02'].includes(at.Atividade_ID) ? ' · a oficina pede-a' : ' · se tiver'));
         ultC.textContent = ult ? `Última leitura conhecida: ${N.fmt(ult.valor)} ${u} (${ult.data})` : '';
       };
       r.e.onchange = () => { un(); if (verReincide) verReincide(); }; un();

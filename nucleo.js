@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-16b';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-17a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -1305,12 +1305,12 @@
     return { ok: !porEnviar && !f.espera.length && !f.rejeitados.length, porEnviar, porConfirmar: f.espera.length, rejeitados: f.rejeitados.length };
   };
   // «Corrigir» um ficheiro rejeitado: os registos dele que a BD não tem voltam a «por enviar» (editam-se ou apagam-se e enviam-se de novo)
-  // D192: o que a app mede grava-se sempre; avisa (e deixa guardar com observação) quando falta a leitura do conta-horas na MNT-01 ou quando está abaixo da última conhecida
+  // D192: o que a app mede grava-se sempre; avisa (e deixa guardar com observação) quando falta a leitura do conta-horas na MNT-01 ou na MNT-02 (D289) ou quando está abaixo da última conhecida
   N.alertaMaquinas = function (maquinas, data, atividade) {
     return (maquinas || []).filter(m => m.equipamento).map(m => {
       const u = N.unidadeContador(m.equipamento), c = N.num(m.contador);
       if (!u) return '';
-      if (c == null || c <= 0) return atividade === 'MNT-01' ? `Falta a leitura do ${N.nomeContador(u)} (${u}) de ${m.equipamento}: a oficina pede-a sempre nas revisões (é o número do painel da máquina). Pode guardar sem ela.` : '';
+      if (c == null || c <= 0) return ['MNT-01', 'MNT-02'].includes(atividade) ? `Falta a leitura do ${N.nomeContador(u)} (${u}) de ${m.equipamento}: a oficina pede-a nas revisões e nas reparações (é o número do painel da máquina). Pode guardar sem ela.` : '';
       const ult = N.ultimoContador(m.equipamento, data);
       return ult && c + EPS < ult.valor ? `A leitura do ${N.nomeContador(u)} de ${m.equipamento} (${N.fmt(c)} ${u}) é menor do que a última conhecida (${N.fmt(ult.valor)} ${u} em ${ult.data}): confirmar o número do painel.` : '';
     }).filter(Boolean).join(' ');
