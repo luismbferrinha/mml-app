@@ -197,6 +197,8 @@
 
   // ------------------------------------------------------------ campos
   const campo = (rotulo, el, ajuda) => h('div', {}, h('label', {}, rotulo, ajuda ? h('small', {}, ' · ' + ajuda) : null), el);
+  // pesos de um saco: cada peso com o seu nome por cima e os dois lado a lado, também no telemóvel (D290)
+  const linhaPesos = (titulo, r) => h('div', { class: 'cartao' }, h('div', { class: 't' }, titulo), h('div', { class: 'dois' }, campo('Cheio (bruto), kg', r.b), campo('Vazio (tara), kg', r.t)));
   const inp = (tipo, v, attrs) => h('input', Object.assign({ type: tipo, value: v == null ? '' : v }, tipo === 'number' ? { inputmode: 'decimal', step: 'any', min: '0' } : {}, attrs || {}));
   function sel(opcoes, v, vazio) {   // opcoes: [[valor, texto, grupo?]]
     const s = h('select', {});
@@ -389,6 +391,7 @@
     ecra('Registo guardado',
       h('div', { class: 'cartao' }, h('div', { class: 't' }, '✔ ' + r.resumo), h('div', { class: 's' }, 'Guardado neste aparelho. Enviar no fim do dia em «Os meus registos».')),
       codigos.length ? h('div', { class: 'info' }, r.tipo === 'guia' ? 'Número da guia: escrever no papel que segue com a mercadoria.' :
+        r.tipo === 'divisao' ? 'Escrever já cada código no seu saco novo, pela ordem em que se pesaram. A etiqueta vem depois, do escritório:' :
         r.tipo === 'embalagem' ? 'Escrever estes códigos nas embalagens (um por saco ou caixa):' :
         r.tipo === 'enxertia' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas enxertadas:' : r.tipo === 'garfos' ? 'Escrever este código nos garfos (ou no saco que os guarda):' : r.tipo === 'inventario_mudas' ? 'Escrever este código na etiqueta do tabuleiro ou do lote de mudas contado:' :
         r.tipo === 'entrada_cofre' ? 'Escrever este código no saco das sementes (ou num papel junto dos rizomas):' : r.tipo === 'material' ? 'Escrever este código na guia ou na fatura recebida e arquivá-la:' : r.tipo === 'pedido_material' ? 'Número do pedido (para perguntar por ele ou referir na receção):' : r.tipo === 'sementes_arvore' ? 'Escrever este código na etiqueta do saco (ou pedir ao escritório a etiqueta com QR) e levar o saco para o cofre:' : 'Escrever este código na ficha e na placa do lote:') : null,
@@ -423,7 +426,8 @@
       h('div', { class: 'grelha' },
         tile('🧺', 'Colheita', 'cacau, banana e outros frutos', colheita, 'dest'),
         tile('🔥', 'Processamento', nProc ? `${nProc} à espera` : 'quebra, fermentação, secagem', processamento),
-        tile('📦', 'Embalagem', nEmb ? `${nEmb} por embalar` : 'sacos e caixas', embalagem)),
+        tile('📦', 'Embalagem', nEmb ? `${nEmb} por embalar` : 'sacos e caixas', embalagem),
+        tile('⚖️', 'Dividir saco', 'um saco em sacos mais pequenos', dividir)),
       h('h2', {}, 'Viveiro e indústria'),
       h('div', { class: 'grelha' },
         tile('🌱', 'Mudas', nGuiasM ? `${nGuiasM} guia(s) de mudas a caminho` : 'cofre, semear, carregar, plantar', mudas, nGuiasM ? 'aviso' : 'dest'),
@@ -446,6 +450,7 @@
       h('h2', {}, 'Transporte e combustível'),
       h('div', { class: 'grelha' },
         tile('🚚', 'Guia de transporte', 'expedir mudas, cacau, materiais', guia),
+        tile('🎁', 'Entregar sacos', 'oferta ou venda, sem guia', entregarSacos),
         tile('📥', 'Receber guia', nGuias ? `${nGuias} por receber` : 'conferir à chegada', receber, nGuias ? 'aviso' : ''),
         tile('⛽', 'Combustível', 'abastecer, encher, conferir', combustivel)),
       h('h2', {}, 'Aparelho'),
@@ -650,9 +655,9 @@
       resto.style.borderLeftColor = t > s.Qtd + 0.0005 ? 'var(--err)' : 'var(--o)';
     }
     function mais() {
-      const r = { b: inp('number', '', { placeholder: 'bruto kg' }), t: inp('number', rows.length ? rows[rows.length - 1].t.value : '', { placeholder: 'tara kg' }) };
+      const r = { b: inp('number', '', { placeholder: 'kg' }), t: inp('number', rows.length ? rows[rows.length - 1].t.value : '', { placeholder: 'kg' }) };
       r.b.oninput = r.t.oninput = calc; rows.push(r);
-      linhas.append(h('div', { class: 'tres' }, h('div', { style: 'align-self:center;font-weight:600' }, `${nome} ${rows.length}`), r.b, r.t));
+      linhas.append(linhaPesos(`${nome} ${rows.length}`, r));
     }
     mais();
     const guarda = selLote(['ARM', 'IND', 'SEC'], N.armazemDe(s.Lote_ID) || s.Lote_ID, 'Escolher…');
@@ -664,6 +669,61 @@
       campo(`Guardado em`, guarda, `onde ficam os ${nome}s; por defeito o armazém da fazenda`), campo('Observações', obs),
       btn('Guardar embalagem', () => registarComAlerta(() => N.alertaEmbalar(dados()), obs, () => N.embalar(dados()), () => embalagem())));
     calc();
+  }
+
+  // ------------------------------------------------------------ dividir um saco (D255) e entregar sacos sem guia (D283)
+  function dividir() {
+    const lista = N.embalagensEmStock();
+    if (!lista.length) return ecra('Dividir saco', h('div', { class: 'info' }, 'Não há sacos em stock neste aparelho. Se o saco foi feito noutro aparelho, atualizar primeiro as listas.'));
+    listaEspera('Dividir saco', 'Escolher o saco que se vai abrir.', lista,
+      s => h('div', { class: 'cartao', onclick: () => dividirUm(s), style: 'cursor:pointer' }, h('div', { class: 't' }, s.batch.Codigo_Externo),
+        h('div', { class: 's' }, `${N.nomeItem(s.Item_ID)} · ${N.fmt(s.Qtd, 3)} kg · em ${N.nomeLote(s.Lote_ID)}`)));
+  }
+  function dividirUm(s) {
+    marcar('dividir', { b: s.Batch_GUID, l: s.Lote_ID });
+    const nome = /^CX-/.test(s.batch.Codigo_Externo) ? 'caixa' : 'saco', data = inp('date', N.hoje(), { max: N.hoje() }), obs = h('textarea', {}), linhas = h('div', {}), resto = h('div', { class: 'info' }), rows = [];
+    function calc() {
+      const t = rows.reduce((a, r) => a + Math.max(0, (N.num(r.b.value) || 0) - (N.num(r.t.value) || 0)), 0), fica = s.Qtd - t;
+      resto.textContent = `Tirado agora: ${N.fmt(t, 3)} kg · ${fica < -0.0005 ? `${N.fmt(-fica, 3)} kg a mais do que havia` : `ficam ${N.fmt(Math.max(0, fica), 3)} kg no ${s.batch.Codigo_Externo}`}`;
+      resto.style.borderLeftColor = fica < -0.0005 ? 'var(--err)' : 'var(--o)';
+    }
+    function mais() {
+      const r = { b: inp('number', '', { placeholder: 'kg' }), t: inp('number', rows.length ? rows[rows.length - 1].t.value : '', { placeholder: 'kg' }) };
+      r.b.oninput = r.t.oninput = calc; rows.push(r);
+      linhas.append(linhaPesos(`${nome} ${rows.length}`, r));
+    }
+    mais();
+    const guarda = selLote(['ARM', 'IND', 'SEC', 'FAZ'], s.Lote_ID, 'Escolher…');
+    const dados = () => ({ batch: s.Batch_GUID, lote_stock: s.Lote_ID, data: data.value, embalagens: rows.map(r => ({ bruto: r.b.value, tara: r.t.value })), guardado: guarda.value, obs: obs.value,
+      codigos_fixos: edicao ? edicao.ret.registo.codigos : null });
+    ecra('Dividir ' + s.batch.Codigo_Externo, h('div', { class: 'cartao' }, h('div', { class: 't' }, N.nomeItem(s.Item_ID)), h('div', { class: 's' }, `${N.fmt(s.Qtd, 3)} kg · em ${N.nomeLote(s.Lote_ID)}`)),
+      campo('Data', data), h('label', {}, `Peso de cada ${nome} ${nome === 'caixa' ? 'nova' : 'novo'}`, h('small', {}, ' · bruto (cheio) e tara (vazio), em kg')), linhas,
+      h('button', { class: 'btn sec peq', type: 'button', onclick: () => { mais(); calc(); } }, nome === 'caixa' ? '+ outra caixa' : '+ outro saco'), resto,
+      campo('Guardado em', guarda, 'por defeito, onde já está o de origem'), campo('Observações', obs, 'sem nomes de pessoas'),
+      btn('Guardar divisão', () => registarComAlerta(() => N.alertaDividir(dados()), obs, () => N.dividir(dados()), () => dividir())));
+    calc();
+  }
+  function entregarSacos() {
+    const ss = N.embalagensEmStock();
+    if (!ss.length) return ecra('Entregar sacos', h('div', { class: 'info' }, 'Não há sacos em stock neste aparelho. Se foram feitos noutro aparelho, atualizar primeiro as listas.'));
+    marcar('entregarSacos');
+    const locais = [...new Set(ss.map(s => s.Lote_ID))].sort();
+    const c = { data: inp('date', N.hoje(), { max: N.hoje() }), tipo: sel(Object.entries(N.ENTREGAS), null, 'Oferta ou venda?'), lote: sel(locais.map(l => [l, N.nomeLote(l)]), locais.length === 1 ? locais[0] : null, 'Escolher…'),
+      quem: inp('text', '', { placeholder: 'pessoa ou entidade', autocomplete: 'off' }), papel: inp('text', '', { placeholder: 'n.º do papel, se houver' }), obs: h('textarea', {}) };
+    const linhas = [], dL = h('div', {}), total = h('div', { class: 'info' }), lembrar = h('div', { class: 'info' }, 'Se a venda leva guia de transporte, não registar aqui: usar «Guia de transporte», que já tira os sacos do stock.');
+    const doLocal = () => ss.filter(s => s.Lote_ID === c.lote.value);
+    const conta = () => { const ids = new Set(linhas.map(x => x.value).filter(Boolean)), q = doLocal().filter(s => ids.has(s.Batch_GUID)); total.textContent = `Saem ${q.length} saco(s) inteiro(s) · ${N.fmt(q.reduce((a, s) => a + s.Qtd, 0), 3)} kg`; };
+    const opcoes = () => doLocal().map(s => [s.Batch_GUID, s.rotulo]);
+    const vazio = () => (c.lote.value ? 'Escolher o saco…' : 'Escolher primeiro onde estão');
+    function mais() { const x = sel(opcoes(), null, vazio()); x.onchange = conta; linhas.push(x); dL.append(h('div', { class: 'cartao' }, x)); }
+    c.lote.onchange = () => { linhas.forEach(x => { const v = x.value; x.replaceChildren(...sel(opcoes(), v, vazio()).childNodes); x.value = opcoes().some(o => o[0] === v) ? v : ''; }); conta(); };
+    c.tipo.onchange = () => { lembrar.hidden = c.tipo.value !== 'VENDA'; };
+    mais(); conta(); c.tipo.onchange();
+    ecra('Entregar sacos', h('div', { class: 'info' }, 'Sacos que saem sem guia de transporte. Sai sempre o saco inteiro; para dar só uma parte, dividir primeiro o saco.'),
+      h('div', { class: 'dois' }, campo('Data', c.data), campo('Oferta ou venda', c.tipo)), lembrar, campo('Onde estão os sacos', c.lote),
+      h('h2', {}, 'Sacos'), dL, h('button', { class: 'btn sec peq', type: 'button', onclick: mais }, '+ outro saco'), total,
+      campo('Quem recebe', c.quem, 'opcional; fica só na base de dados'), campo('Papel assinado', c.papel, 'opcional'), campo('Observações', c.obs, 'sem nomes de pessoas'),
+      btn('Guardar entrega', () => registar(() => N.entregarSacos({ data: c.data.value, tipo: c.tipo.value, lote: c.lote.value, sacos: linhas.map(x => x.value), destinatario: c.quem.value, papel: c.papel.value, obs: c.obs.value }), entregarSacos)));
   }
 
   // ------------------------------------------------------------ guia de transporte
@@ -1698,6 +1758,7 @@
     contagem: a => contagem(a), atividade: () => atividade(), substrato: () => substrato(), tubos: () => tubos(), sementeira: () => sementeira(), biofertilizante: () => biofertilizante(),
     etapa: a => { const s = N.stockPara('PRO-02').find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O lote de produção já não está à espera desta etapa.'); etapa(s); },
     embalar: a => { const s = N.paraEmbalar(true).find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O produto já não está por embalar.'); embalar(s); },
+    dividir: a => { const s = N.embalagensEmStock().find(x => x.Batch_GUID === a.b && x.Lote_ID === a.l); if (!s) throw new Error('O saco de origem já não tem stock neste local.'); dividirUm(s); }, entregarSacos: () => entregarSacos(),
     receberUma: g => { const d = N.guiasAbertas().find(x => x.Documento_GUID === g); if (!d) throw new Error('A guia já não está por receber.'); receberUma(d); }
   };
   function editar(r) {
@@ -1796,7 +1857,7 @@
     if (/[?&]teste=1/.test(location.search) && S.dados) {   // verificação automática dos ecrãs (testes/test_app.py)
       S.cfg = { tablet: 'T01', n_mec: String(S.dados.tabelas.Colaborador[0].N_Mec), fazenda: '', quem_em: N.hoje() };
       const res = [];
-      for (const [nome, fn] of [['inicio', inicio], ['colheita', colheita], ['processamento', processamento], ['embalagem', embalagem], ['guia', guia], ['receber', receber],
+      for (const [nome, fn] of [['inicio', inicio], ['colheita', colheita], ['processamento', processamento], ['embalagem', embalagem], ['dividir', dividir], ['entregar-sacos', entregarSacos], ['guia', guia], ['receber', receber],
         ['combustivel-a', () => combustivel('a')], ['combustivel-e', () => combustivel('e')], ['combustivel-c', () => combustivel('c')], ['ferramentas-e', () => ferramentas('e')], ['ferramentas-d', () => ferramentas('d')], ['ferramentas-q', () => ferramentas('q')], ['atividade', atividade], ['biopot', biopot], ['substrato', substrato], ['tubos', tubos], ['sementeira', sementeira], ['enxertia', enxertia], ['garfos', garfos], ['material', material], ['pedir-material', pedirMaterial], ['avarias-abertas', () => avariasAbertas()], ['pedidos-abertos', () => pedidosAbertos()],['inventario-mudas', mudasInv], ['contagem', contagem], ['contagem-armazem', () => contagem('armazem')], ['contagem-sementes', () => contagem('sementes')], ['contagem-mudas', () => contagem('mudas')], ['inventario-bio', inventarioBio], ['cam08', () => atividade('CAM-08')], ['biofertilizante', biofertilizante], ['stock', stock],
         ['mudas', mudas], ['entrada-cofre', entradaCofre], ['sementes-arvore', sementesArvore], ['atividade-cam08', () => atividade('CAM-08')], ['atividade-bio02', () => atividade('BIO-02')], ['semear', semear], ['semear-estufa', semearEstufa], ['semear-lote', semearLote], ['carregar', () => guia('mudas')], ['plantar', plantar], ['morreram', morreram],   // D214
         ['registos', registos], ['configuracao', configuracao]]) {
@@ -1960,6 +2021,29 @@
         res.push(`embalar-alerta:${temLista && mostrou && gravou ? 'ok' : `ERRO lista ${temLista}, alerta ${mostrou}, gravou ${gravou}`}`);
         if (gravou) { S.registos.splice(S.registos.indexOf(r), 1); await persistir(); }
       } catch (e) { res.push('embalar-alerta:ERRO ' + e.message); }
+      try {   // dividir um saco e entregar: alerta acima do saldo, editar mantém os códigos e as escolhas, a entrega tira o saco do stock
+        const botao = t => Array.from(document.querySelectorAll('#ecra button')).find(b => b.textContent === t), esperar = () => new Promise(z => setTimeout(z, 200)), ult = () => S.registos[S.registos.length - 1];
+        const s = N.embalagensEmStock()[0], nAntes = S.registos.length;
+        if (!s) throw new Error('não há sacos nos dados de teste');
+        const pesos = v => { const ns = Array.from(document.querySelectorAll('#ecra input[type=number]')); v.forEach((x, i) => { ns[i].value = x; ns[i].oninput(); }); };
+        dividir(); const temLista = $('#ecra').textContent.includes(s.batch.Codigo_Externo);
+        dividirUm(s); pesos([s.Qtd + 101, 1]); botao('Guardar divisão').onclick();
+        const alerta = !!$('#alerta-registo') && S.registos.length === nAntes;
+        dividirUm(s); botao('+ outro saco').click(); pesos([0.3, 0.1, 0.4, 0.1]); await botao('Guardar divisão').onclick(); await esperar();
+        const r = ult(), cods = r.codigos.join(), gravou = S.registos.length === nAntes + 1 && r.codigos.length === 2 && r.codigos.every(x => $('#ecra').textContent.includes(x));
+        editar(r); const reposto = Array.from(document.querySelectorAll('#ecra input[type=number]')).map(x => x.value).join() === '0.3,0.1,0.4,0.1';
+        await botao('Guardar divisão').onclick(); await esperar();
+        const r2 = ult(), editou = r2 !== r && r2.codigos.join() === cods && S.registos.length === nAntes + 1;
+        entregarSacos(); const nb = r2.tabelas.Batch[0].Batch_GUID, campos = () => Array.from(document.querySelectorAll('#ecra select'));
+        campos()[0].value = 'VENDA'; campos()[0].onchange(); campos()[1].value = s.Lote_ID; campos()[1].onchange(); campos()[2].value = nb; campos()[2].onchange();
+        await botao('Guardar entrega').onclick(); await esperar();
+        const e1 = ult(), vendeu = e1.tipo === 'entrega' && !N.embalagensEmStock().some(x => x.Batch_GUID === nb);
+        editar(e1); const voltou = campos()[0].value === 'VENDA' && campos()[1].value === s.Lote_ID && campos()[2].value === nb;
+        await botao('Guardar entrega').onclick(); await esperar();
+        const certo = temLista && alerta && gravou && reposto && editou && vendeu && voltou && S.registos.length === nAntes + 2;
+        res.push(`dividir-entregar:${certo ? 'ok' : `ERRO lista ${temLista}, alerta ${alerta}, gravou ${gravou}, reposto ${reposto}, editou ${editou}, vendeu ${vendeu}, voltou ${voltou}, ${$('#ecra').textContent.slice(0, 80)}`}`);
+        S.registos.splice(nAntes); await persistir();
+      } catch (e) { res.push('dividir-entregar:ERRO ' + e.message); }
       try {   // melhoria 9 (D180): um registo de um ficheiro rejeitado aparece como REJEITADO e «Corrigir» volta a pô-lo por enviar
         const rj = { id: 'teste-rej', tipo: 'atividade', criado_em: N.agora(), resumo: 'Registo rejeitado TESTE', enviado: N.agora(), app: N.VERSAO_APP,
           tabelas: { Evento: [{ Evento_GUID: 'teste-rej-ev', Data: N.hoje() }], Movimento: [], Batch: [], Evento_Equipamento: [], Documento: [] }, atualizar: { Documento: [] } };

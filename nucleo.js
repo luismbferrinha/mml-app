@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const N = {};
-  N.VERSAO_APP = '2026-12-17a';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
+  N.VERSAO_APP = '2026-12-17b';   // igual à VERSAO de sw.js (o teste confere); cada registo guarda-a (P74)
   const S = N.S = { cfg: null, dados: null, registos: [], cont: { evt: 0, bat: 0, col: {}, emb: {}, doc: {} }, aparelho: '' };   // aparelho: identificador gerado na 1.ª abertura (D199)
   const I = N.I = {};
   const EPS = 1e-6;
@@ -403,12 +403,16 @@
   };
   // Alertas (D192): mostram a situação e sugerem uma observação; NUNCA impedem de gravar. A margem muda-se aqui, com o histórico.
   N.MARGEM_ALERTA = 0.02;   // 2 %, a mesma das guias de transporte (TOL_GUIA do validador)
+  const somaLiquidos = emb => r3((emb || []).reduce((a, e) => a + Math.max(0, (N.num(e.bruto) || 0) - (N.num(e.tara) || 0)), 0));
+  function entrouNoLote(s) {   // o que o lote tinha ao nascer: do escritório ou, se ainda não foi importado, dos registos deste aparelho
+    let entrou = Number(s.batch.Entrou) || 0;
+    if (!entrou) S.registos.forEach(r => r.tabelas.Movimento.forEach(m => { if (m.Batch_GUID === s.Batch_GUID && m.Movimento_Tipo_ID === 'PRODUCAO' && Number(m.Quantidade) > 0) entrou += Number(m.Quantidade); }));
+    return entrou;
+  }
   N.alertaEmbalar = function (f) {
     const s = N.paraEmbalar(true).find(x => x.Batch_GUID === f.batch && x.Lote_ID === f.lote_stock);
     if (!s) return '';
-    const total = r3((f.embalagens || []).reduce((a, e) => a + Math.max(0, (N.num(e.bruto) || 0) - (N.num(e.tara) || 0)), 0));
-    let entrou = Number(s.batch.Entrou) || 0;   // o que o lote tinha ao nascer: do escritório ou, se ainda não foi importado, dos registos deste aparelho
-    if (!entrou) S.registos.forEach(r => r.tabelas.Movimento.forEach(m => { if (m.Batch_GUID === s.Batch_GUID && m.Movimento_Tipo_ID === 'PRODUCAO' && Number(m.Quantidade) > 0) entrou += Number(m.Quantidade); }));
+    const total = somaLiquidos(f.embalagens), entrou = entrouNoLote(s);
     if (total - s.Qtd <= N.MARGEM_ALERTA * (entrou || total)) return '';
     return `Havia ${N.fmt(Math.max(0, s.Qtd), 3)} kg por embalar e as embalagens de agora somam ${N.fmt(total, 3)} kg${s.Qtd < -EPS ? ` (antes já se tinham embalado ${N.fmt(-s.Qtd, 3)} kg a mais)` : ''}. A diferença pode vir de uma etapa anterior.`;
   };
@@ -509,6 +513,67 @@
       r.codigos.push(cod);
     });
     r.resumo = `Embalagem de ${col}: ${r.codigos[0]}${r.codigos.length > 1 ? ' a ' + r.codigos[r.codigos.length - 1] : ''} · ${N.fmt(total)} kg${guarda && guarda !== s.Lote_ID ? ' · guardado em ' + guarda : ''}`;
+    return guardar(r);
+  };
+
+  // ---------------------------------------------------------------- sacos já feitos: dividir e entregar sem guia
+  // Os sacos e as caixas que há, e onde estão.
+  N.embalagensEmStock = function () {
+    const bat = N.batches();
+    return N.saldos().filter(s => s.Batch_GUID && bat[s.Batch_GUID] && /^(SAC|CX)-/.test(bat[s.Batch_GUID].Codigo_Externo || ''))
+      .map(s => Object.assign({ batch: bat[s.Batch_GUID], rotulo: N.rotuloStock(s, bat) }, s))
+      .sort((a, b) => (a.batch.Codigo_Externo < b.batch.Codigo_Externo ? -1 : 1));
+  };
+  const embalagemEm = (b, l) => N.embalagensEmStock().find(x => x.Batch_GUID === b && x.Lote_ID === l);
+  N.alertaDividir = function (f) {   // D192: mostra, nunca impede
+    const s = embalagemEm(f.batch, f.lote_stock);
+    if (!s) return '';
+    const total = somaLiquidos(f.embalagens);
+    if (total - s.Qtd <= N.MARGEM_ALERTA * (entrouNoLote(s) || total)) return '';
+    return `O ${s.batch.Codigo_Externo} tinha ${N.fmt(s.Qtd, 3)} kg e os novos somam ${N.fmt(total, 3)} kg: ${N.fmt(total - s.Qtd, 3)} kg a mais.`;
+  };
+  // Dividir (D255): 1 embalagem (PRO-03) por saco novo, tirada do saco de origem, que fica como está (só o saldo desce). A colheita, o lote e
+  // a variedade são os do saco de origem (N39). A observação do evento vai para o extrato do rastreio: nunca leva nomes de pessoas.
+  N.dividir = function (f) {
+    const s = embalagemEm(f.batch, f.lote_stock);
+    exigir(s, 'Falta escolher o saco a dividir.');
+    const emb = (f.embalagens || []).map(e => ({ bruto: N.num(e.bruto), tara: N.num(e.tara) })).filter(e => e.bruto != null || e.tara != null);
+    exigir(emb.length, 'Falta pelo menos um saco novo com peso bruto e tara.');
+    emb.forEach((e, i) => exigir(e.bruto > e.tara && e.tara > 0, `Saco novo ${i + 1}: o peso bruto tem de ser maior do que a tara, e a tara maior do que zero.`));
+    depoisDaAnterior(s, f.data);
+    const guarda = f.guardado || s.Lote_ID, origem = s.batch.Codigo_Externo, pre = origem.split('-')[0];
+    exigir(I.lote[guarda], 'O local onde ficam guardados não existe.');
+    const r = novoRegisto('divisao', ''), obs = String(f.obs || '').trim();
+    r.codigos = [];
+    const fixos = (f.codigos_fixos || []).filter(x => N.codigoEmbalagemValido(pre, x));   // ao editar mantêm-se: já podem estar escritos nos sacos (D149)
+    emb.forEach((e, i) => {
+      const liq = r3(e.bruto - e.tara), cod = fixos[i] || proximaEmbalagem(pre, f.data);
+      const ev = evento(r, { Data: f.data, Atividade_ID: 'PRO-03', Lote_ID: s.Lote_ID, Quantidade_Executada: liq, Unidade_ID: 'kg', Documento_Ref: cod,
+        Evento_Origem_GUID: s.batch.Evento_Criacao_GUID || '', Observacao: `Divisão do ${origem}.${obs ? ' ' + obs : ''}` });
+      const b = batch(r, ev, { Item_ID: s.Item_ID, Variedade_ID: s.batch.Variedade_ID || '', Lote_Origem_ID: s.batch.Lote_Origem_ID || '', Codigo_Externo: cod });
+      mov(r, ev, 'CONSUMO', s.Item_ID, s.Lote_ID, -liq, { Batch_GUID: s.Batch_GUID }, true);
+      mov(r, ev, 'PRODUCAO', s.Item_ID, guarda, liq, { Batch_GUID: b.Batch_GUID });
+      med(r, ev, 'EMB_PESO_BRUTO', e.bruto, { Batch_GUID: b.Batch_GUID });
+      med(r, ev, 'EMB_TARA', e.tara, { Batch_GUID: b.Batch_GUID });
+      r.codigos.push(cod);
+    });
+    const total = somaLiquidos(emb);
+    r.resumo = `Divisão do ${origem}: ${emb.length} ${pre === 'CX' ? 'caixa(s) nova(s)' : 'saco(s) novo(s)'} · ${N.fmt(total, 3)} kg · ficam ${N.fmt(Math.max(0, s.Qtd - total), 3)} kg no de origem`;
+    return guardar(r);
+  };
+  // Entregar sem guia (D283): sai o saldo todo de cada saco. O nome de quem recebe fica só na linha do movimento (D113, D255 (5)).
+  N.ENTREGAS = { OFERTA: 'Oferta', VENDA: 'Venda' };
+  N.entregarSacos = function (f) {
+    exigir(N.ENTREGAS[f.tipo], 'Falta dizer se é oferta ou venda.');
+    exigir(I.lote[f.lote], 'Falta escolher onde estão os sacos.');
+    const ids = (f.sacos || []).filter(Boolean);
+    exigir(ids.length, 'Falta escolher pelo menos um saco.');
+    exigir(new Set(ids).size === ids.length, 'O mesmo saco está escolhido duas vezes.');
+    const r = novoRegisto('entrega', ''), quem = String(f.destinatario || '').trim(), papel = String(f.papel || '').trim();
+    const sacos = ids.map(b => { const s = embalagemEm(b, f.lote); exigir(s, 'Um dos sacos escolhidos já não está neste local.'); depoisDaAnterior(s, f.data); return s; });
+    const ev = evento(r, { Data: f.data, Atividade_ID: 'LOG-02', Lote_ID: f.lote, Documento_Ref: papel, Observacao: f.obs || '' });
+    sacos.forEach(s => mov(r, ev, f.tipo, s.Item_ID, f.lote, -s.Qtd, { Batch_GUID: s.Batch_GUID, Observacao: quem ? `${N.ENTREGAS[f.tipo]} a ${quem}` : '' }));
+    r.resumo = `${N.ENTREGAS[f.tipo]}: ${sacos.map(s => s.batch.Codigo_Externo).join(', ')} · ${N.fmt(sacos.reduce((a, s) => a + s.Qtd, 0), 3)} kg · de ${f.lote}`;
     return guardar(r);
   };
 
@@ -1373,7 +1438,7 @@ N.lerListasLink = function (resposta) {
 };
   N.marcarEnviados = (ids, pacote) => { const s = new Set(ids), quando = N.agora(); S.registos.forEach(r => { if (s.has(r.id)) { r.enviado = quando; r.pacote = pacote || ''; } }); };
   // registos deste aparelho que usam os lotes de produção ou os documentos criados por outro (D169: a recusa diz qual)
-  const NOME_TIPO = { colheita: 'Colheita', processamento: 'Processamento', embalagem: 'Embalagem', guia: 'Guia de transporte', rececao: 'Receção de guia', abastecimento: 'Abastecimento',
+  const NOME_TIPO = { colheita: 'Colheita', processamento: 'Processamento', embalagem: 'Embalagem', divisao: 'Divisão de saco', entrega: 'Entrega de sacos', guia: 'Guia de transporte', rececao: 'Receção de guia', abastecimento: 'Abastecimento',
     combustivel: 'Entrada de combustível', conferencia: 'Conferência de combustível', atividade: 'Atividade', garfos: 'Garfos recebidos', enxertia: 'Enxertia',
     inventario_mudas: 'Inventário de mudas', contagem: 'Contagem de stock', entrada_cofre: 'Entrada no cofre', sementes_arvore: 'Sementes das nossas árvores', material: 'Material recebido' };
   N.nomeTipoRegisto = t => NOME_TIPO[t] || t;
